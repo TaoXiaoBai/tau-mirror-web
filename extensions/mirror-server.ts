@@ -2737,7 +2737,19 @@ export default function (pi: ExtensionAPI) {
               : `没有找到模型 ${wantedProvider} :: ${wantedId}（该供应商尚未加载）`));
             break;
           }
-          const wasBusy = !ctx.isIdle();
+          let wasBusy = !ctx.isIdle();
+          // Model switching is safe during a live turn: stop the current
+          // provider request, wait for Pi to settle, then apply the new model.
+          // Plan Mode has its own pause/resume path below; ordinary turns do
+          // not need to be rejected merely because streaming is active.
+          if (wasBusy && !planModeState.enabled && !planModeState.executing) {
+            ctx.abort();
+            if (!await waitForRuntimeIdle(ctx, 12000)) {
+              sendTo(ws, error("set_model", "Timed out waiting for the current response to stop"));
+              break;
+            }
+            wasBusy = false;
+          }
           // Refresh Plan Mode ownership before deciding whether an active turn
           // may be interrupted; the cached broadcast can lag by a tick.
           if (wasBusy) {
@@ -3783,7 +3795,9 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
         for (const file of files) {
           try {
             const filePath = path.join(projectDir, file);
-            const parsed = await parseSessionFile(filePath, readline);
+            const isCurrent = !!latestCtx && sessionPathsEqual(latestCtx.sessionManager.getSessionFile() || "", filePath);
+            const parsed = await parseSessionFile(filePath, readline, isCurrent);
+
             if (parsed) {
               const stat = fs.statSync(filePath);
               const isTmux = tmuxFiles.has(filePath);
@@ -3911,7 +3925,7 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
   // ═══════════════════════════════════════
   // Parse session file header
   // ═══════════════════════════════════════
-  async function parseSessionFile(filePath: string, readline: any) {
+  async function parseSessionFile(filePath: string, readline: any, includeEmpty = false) {
     const stream = fs.createReadStream(filePath, { encoding: "utf8" });
     const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
 
@@ -3952,7 +3966,8 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     if (latestName !== null) sessionName = latestName || null;
 
     if (!header?.id) return null;
-    if (userMessageCount <= 1 && lineCount <= 8) return null; // pipe mode
+    if (!includeEmpty && userMessageCount <= 1 && lineCount <= 8) return null; // pipe mode
+
 
     return {
       id: header.id,

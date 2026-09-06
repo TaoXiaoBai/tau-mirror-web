@@ -1932,6 +1932,14 @@ function handleModelSelect(event) {
   if (event.contextUsage) applyContextUsage(event.contextUsage);
   updateModelLabel();
   updateThinkingBtn();
+  // A model_select event can arrive during streaming. Repaint an already-open
+  // picker instead of leaving it closed after the state update.
+  if (modelDropdownMenu && !modelDropdownMenu.classList.contains('hidden')) {
+    openModelDropdown();
+  }
+  if (thinkingMenu && !thinkingMenu.classList.contains('hidden')) {
+    openThinkingMenu();
+  }
   if (previousKey !== getModelKey(model) && modelDropdownMenu && !modelDropdownMenu.classList.contains('hidden')) {
     openModelDropdown();
   }
@@ -2360,11 +2368,16 @@ function openModelDropdown() {
 
   modelDropdownMenu.classList.remove('hidden');
   modelDropdown.classList.add('open');
+  modelPickerOpen = true;
   modelDropdownBtn.setAttribute('aria-expanded', 'true');
   requestAnimationFrame(() => search.focus());
 }
 
+let modelPickerOpen = false;
+let thinkingPickerOpen = false;
+
 function closeModelDropdown() {
+  modelPickerOpen = false;
   modelDropdownMenu.classList.add('hidden');
   modelDropdown.classList.remove('open');
   modelDropdownBtn.setAttribute('aria-expanded', 'false');
@@ -2612,11 +2625,13 @@ function openThinkingMenu() {
     thinkingMenu.appendChild(item);
   });
   thinkingMenu.classList.remove('hidden');
+  thinkingPickerOpen = true;
   thinkingControl.classList.add('open');
   thinkingBtn.setAttribute('aria-expanded', 'true');
 }
 
 function closeThinkingMenu() {
+  thinkingPickerOpen = false;
   thinkingMenu.classList.add('hidden');
   thinkingControl.classList.remove('open');
   thinkingBtn.setAttribute('aria-expanded', 'false');
@@ -2806,6 +2821,9 @@ async function newSession() {
     updateMirrorInputState();
     updateCostDisplay();
     updateTokenUsage();
+    sidebar.loadSessions({ quiet: true }).catch(() => {});
+    setTimeout(() => sidebar.loadSessions({ quiet: true }).catch(() => {}), 450);
+    setTimeout(() => sidebar.loadSessions({ quiet: true }).catch(() => {}), 1400);
     showToast(t('newSessionOk'), 'success', 2400);
     if (isMobile()) {
       sidebarEl.classList.add('collapsed');
@@ -3032,6 +3050,11 @@ function handleMirrorSync(data) {
     currentStreamingThinking = '';
     currentStreamingText = '';
     resetStreamingDeltas();
+    // A newly created Pi session may not contain a user message yet. Refresh
+    // the sidebar from the authoritative session snapshot instead of waiting
+    // for the next manual refresh.
+    sidebar?.loadSessions({ quiet: true }).catch(() => {});
+    setTimeout(() => sidebar?.loadSessions({ quiet: true }).catch(() => {}), 450);
   }
   mirrorActiveSessionFile = data.sessionFile || null;
   historyPreviewSessionFile = null;
