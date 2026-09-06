@@ -86,7 +86,11 @@ OpenAI-compatible endpoints are supported. Leading-slash model IDs are preserved
 
 ### Plan Mode
 
-The web UI mirrors Pi's authoritative Plan Mode state. It supports planning, execution, stopping, staying in plan mode, and refining a plan. Tool permissions change with the real backend state rather than an optimistic browser-only toggle.
+The web UI mirrors Pi's authoritative Plan Mode state. It supports planning, execution, pause-after-turn, resuming from unfinished work, stopping, staying in plan mode, and refining a plan. Progress recognizes `[DONE:n]`, checked steps, and localized completion text. If context compaction happens between execution steps, the plan is preserved and resumes afterward. Tool permissions change with the real backend state rather than an optimistic browser-only toggle.
+
+### Context compaction
+
+Manual compaction, threshold compaction, and overflow recovery expose an authoritative backend state. Messages can still be submitted from the web while compaction runs: Tau confirms them into a server-owned queue, delivers them to Pi in order afterward, and reports delivery failures instead of showing a false success. The **Settings → Conversation** auto-compaction toggle now persists Pi's real `compaction.enabled` setting.
 
 ### Save tokens
 

@@ -213,6 +213,18 @@ export class WebSocketClient extends EventTarget {
       case 'work_state':
         this.dispatchEvent(new CustomEvent('workState', { detail: message.data || message }));
         break;
+      case 'compaction_state':
+      case 'auto_compaction_start':
+      case 'auto_compaction_end':
+        this.dispatchEvent(new CustomEvent('compactionState', { detail: message }));
+        break;
+      case 'auto_compaction_setting':
+        this.dispatchEvent(new CustomEvent('autoCompactionSetting', { detail: message }));
+        break;
+      case 'queued_prompt_delivered':
+      case 'queued_prompt_failed':
+        this.dispatchEvent(new CustomEvent('queuedPromptState', { detail: message }));
+        break;
       case 'error':
         this.dispatchEvent(new CustomEvent('serverError', { detail: message }));
         break;

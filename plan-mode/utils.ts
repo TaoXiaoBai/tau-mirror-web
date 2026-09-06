@@ -128,41 +128,60 @@ export function cleanStepText(text: string): string {
 
 export function extractTodoItems(message: string): TodoItem[] {
 	const items: TodoItem[] = [];
-	const headerMatch = message.match(/\*{0,2}Plan:\*{0,2}\s*\n/i);
-	if (!headerMatch) return items;
-
-	const planSection = message.slice(message.indexOf(headerMatch[0]) + headerMatch[0].length);
-	const numberedPattern = /^\s*(\d+)[.)]\s+\*{0,2}([^*\n]+)/gm;
-
-	for (const match of planSection.matchAll(numberedPattern)) {
-		const text = match[2]
+	const lines = message.split(/\r?\n/);
+	const acceptedHeaders = new Set(["plan", "implementation plan", "execution plan", "计划", "执行计划", "实施计划", "步骤"]);
+	const headerIndex = lines.findIndex((line) => {
+		const normalized = line
 			.trim()
-			.replace(/\*{1,2}$/, "")
-			.trim();
-		if (text.length > 5 && !text.startsWith("`") && !text.startsWith("/") && !text.startsWith("-")) {
-			const cleaned = cleanStepText(text);
-			if (cleaned.length > 3) {
-				items.push({ step: items.length + 1, text: cleaned, completed: false });
-			}
-		}
+			.replace(/^#{1,6}\s*/, "")
+			.replace(/\*+/g, "")
+			.replace(/[:：]\s*$/, "")
+			.trim()
+			.toLowerCase();
+		return acceptedHeaders.has(normalized);
+	});
+	if (headerIndex < 0) return items;
+
+	for (const line of lines.slice(headerIndex + 1)) {
+		const match = /^\s*(?:[-*+]\s*)?(?:\[([ xX])\]\s*)?(\d+)[.)、]\s*(.+)$/.exec(line);
+		if (!match) continue;
+		const rawStep = Number(match[2]);
+		const text = match[3].trim().replace(/\*{1,2}$/, "").trim();
+		if (!text || text.startsWith("`") || text.startsWith("/")) continue;
+		const cleaned = cleanStepText(text);
+		if (cleaned.length < 2) continue;
+		items.push({
+			step: Number.isFinite(rawStep) && rawStep > 0 ? rawStep : items.length + 1,
+			text: cleaned,
+			completed: String(match[1] || "").toLowerCase() === "x",
+		});
 	}
 	return items;
 }
 
 export function extractDoneSteps(message: string): number[] {
-	const steps: number[] = [];
-	for (const match of message.matchAll(/\[DONE:(\d+)\]/gi)) {
-		const step = Number(match[1]);
-		if (Number.isFinite(step)) steps.push(step);
+	const steps = new Set<number>();
+	for (const pattern of [
+		/\[DONE\s*:\s*(\d+)\]/gi,
+		/\[(?:x|X|✓|✔)\]\s*(\d+)[.)、]?/g,
+		/(?:步骤|step)\s*(\d+)\s*(?:已完成|完成|complete(?:d)?\b|done\b)/gi,
+	]) {
+		for (const match of message.matchAll(pattern)) {
+			const step = Number(match[1]);
+			if (Number.isFinite(step) && step > 0) steps.add(step);
+		}
 	}
-	return steps;
+	return [...steps];
 }
 
 export function markCompletedSteps(text: string, items: TodoItem[]): number {
-	const doneSteps = extractDoneSteps(text);
-	for (const step of doneSteps) {
+	let changed = 0;
+	for (const step of extractDoneSteps(text)) {
 		const item = items.find((t) => t.step === step);
-		if (item) item.completed = true;
+		if (item && !item.completed) {
+			item.completed = true;
+			changed += 1;
+		}
 	}
-	return doneSteps.length;
+	return changed;
 }

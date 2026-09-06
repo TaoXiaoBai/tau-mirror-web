@@ -66,6 +66,8 @@ let workPhase = 'idle';
 let workStartedAt = 0;
 let workElapsedTimer = null;
 let activeToolName = '';
+let compactionState = { active: false, operationId: 0, reason: 'manual', willRetry: false, queuedPrompts: 0, error: '' };
+let clientMessageSequence = 0;
 
 const sessionCostEl = document.getElementById('session-cost');
 const tokenUsageEl = document.getElementById('token-usage');
@@ -633,10 +635,28 @@ wsClient.addEventListener('workState', (event) => {
   });
 });
 
+wsClient.addEventListener('compactionState', (event) => {
+  applyCompactionState(event.detail);
+});
+
+wsClient.addEventListener('autoCompactionSetting', (event) => {
+  toggleAutoCompact?.classList.toggle('on', event.detail?.enabled !== false);
+});
+
+wsClient.addEventListener('queuedPromptState', (event) => {
+  const data = event.detail || {};
+  if (data.type === 'queued_prompt_delivered') {
+    markQueuedMessageDelivered(data.id);
+  } else if (data.type === 'queued_prompt_failed') {
+    markQueuedMessageFailed(data.id, data.error);
+  }
+});
+
 // Heartbeat replies also reconcile status. This repairs a background tab that
 // was throttled long enough to miss a lifecycle frame without redrawing chat.
 wsClient.addEventListener('pong', (event) => {
   const data = event.detail || {};
+  if (data.compactionState) applyCompactionState(data.compactionState, false);
   if (typeof data.isStreaming === 'boolean' || data.workState) {
     applyAuthoritativeWorkState(data);
   }
@@ -709,10 +729,10 @@ function handleRPCEvent(event) {
       handleToolExecutionEnd(event);
       break;
     case 'auto_compaction_start':
-      handleCompactionStart(event);
+      applyCompactionState({ ...event, active: true });
       break;
     case 'auto_compaction_end':
-      handleCompactionEnd(event);
+      applyCompactionState({ ...event, active: false });
       break;
     case 'extension_ui_request':
       handleExtensionUIRequest(event);
@@ -740,29 +760,61 @@ function handleRPCEvent(event) {
   }
 }
 
+function applyCompactionState(value = {}, renderLifecycle = true) {
+  const wasActive = compactionState.active;
+  compactionState = {
+    ...compactionState,
+    ...value,
+    active: value.active === true,
+    queuedPrompts: Math.max(0, Number(value.queuedPrompts) || 0),
+    error: String(value.error || ''),
+  };
+  if (!contextViz?.classList.contains('hidden')) updateContextViz();
+  if (compactionState.active) hideCompactButton();
+  if (compactionState.active) {
+    if (renderLifecycle && !wasActive) handleCompactionStart(compactionState);
+    state.setStreaming(true);
+    setWorkPhase('compacting', { startedAt: compactionState.startedAt });
+    updateUI();
+  } else {
+    if (renderLifecycle && wasActive) handleCompactionEnd(compactionState);
+    if (value.contextUsage) applyContextUsage(value.contextUsage);
+    // The authoritative work-state event/snapshot decides whether an automatic
+    // retry or a queued prompt keeps Pi busy after compaction.
+  }
+}
+
 function handleCompactionStart(event) {
-  const el = document.createElement('div');
-  el.className = 'system-message compaction-message';
-  el.id = 'compaction-indicator';
-  const reasonMap = { overflow: '上下文溢出', threshold: '上下文接近上限', manual: '手动触发' };
-  const reason = reasonMap[event?.reason] || '自动';
-  const retry = event?.willRetry ? '，完成后将自动重试' : '';
-  el.innerHTML = `<span class="compaction-spinner">⟳</span> 正在整理上下文（${reason}${retry}）…`;
-  messagesContainer.appendChild(el);
+  let el = document.getElementById('compaction-indicator');
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'system-message compaction-message';
+    el.id = 'compaction-indicator';
+    messagesContainer.appendChild(el);
+  }
+  const reasonMap = { overflow: t('compactOverflow'), threshold: t('compactThreshold'), manual: t('compactManual') };
+  const reason = reasonMap[event?.reason] || t('compactAuto');
+  const retry = event?.willRetry ? t('compactRetry') : '';
+  const queued = event?.queuedPrompts ? t('compactionQueuedCount', { n: event.queuedPrompts }) : '';
+  el.innerHTML = `<span class="compaction-spinner">⟳</span> ${escapeHtml(t('compactionWorking', { reason, retry, queued }))}`;
+  el.classList.remove('compaction-done', 'compaction-error');
   messageRenderer.scrollToBottom();
 }
 
 function handleCompactionEnd(event) {
   const indicator = document.getElementById('compaction-indicator');
   if (indicator) {
-    const reasonMap = { overflow: '溢出恢复', threshold: '阈值整理', manual: '手动整理' };
+    const reasonMap = { overflow: t('compactDoneOverflow'), threshold: t('compactDoneThreshold'), manual: t('compactDoneManual') };
     const reason = reasonMap[event?.reason] || '';
-    const retry = event?.willRetry ? '，即将自动重试上一轮请求' : '';
-    indicator.innerHTML = `✓ 上下文已整理${reason ? '（' + reason + '）' : ''}${retry}`;
-    indicator.classList.add('compaction-done');
+    const retry = event?.willRetry ? t('compactRetrySoon') : '';
+    const error = event?.error || '';
+    indicator.textContent = error
+      ? t('compactionFailed', { error: humanizeError(error) })
+      : t('compactDone', { reason: reason ? ` (${reason})` : '', retry });
+    indicator.classList.add(error ? 'compaction-error' : 'compaction-done');
   }
-  // Reset token tracking — next message will update
   lastInputTokens = 0;
+  currentContextUsage = null;
   updateTokenUsage();
   hideCompactButton();
 }
@@ -798,11 +850,20 @@ function handleAgentEnd(event) {
     showChatError(last.errorMessage);
   }
   if (event?.contextUsage) applyContextUsage(event.contextUsage);
-  state.setStreaming(false);
-  setWorkPhase('idle');
+  // Automatic compaction begins after agent_end. Keep the backend-authoritative
+  // compaction phase if it has already arrived instead of flushing Web input.
+  state.setStreaming(compactionState.active);
+  setWorkPhase(compactionState.active ? 'compacting' : 'idle');
   currentStreamingElement = null;
   currentStreamingText = '';
-  updateUI();
+  if (compactionState.active) updateUI();
+  else {
+    // Automatic compaction can be announced immediately after agent_end. Give
+    // that lifecycle frame one task before releasing browser-only follow-ups.
+    setTimeout(() => {
+      if (!compactionState.active && !state.isStreaming) updateUI();
+    }, 0);
+  }
 
   // Notify via tab title if this page is not the active visible tab.
   if (!pageIsActive()) {
@@ -1328,6 +1389,32 @@ function renderAttachmentPreviews() {
 
 let messageQueue = [];
 
+function nextClientMessageId() {
+  clientMessageSequence += 1;
+  return `web-${Date.now().toString(36)}-${clientMessageSequence.toString(36)}`;
+}
+
+function queueLocalMessage(cmd, queue = 'stream') {
+  if (!messageQueue.some(item => item.clientMessageId === cmd.clientMessageId)) {
+    messageQueue.push({ ...cmd, queue, status: 'queued' });
+  }
+  renderQueuedMessages();
+}
+
+async function submitPrompt(cmd, { render = true } = {}) {
+  if (render) messageRenderer.renderUserMessage({ content: cmd.message, images: cmd.images });
+  const data = await rpcCommand(cmd);
+  if (!data?.success) {
+    if (render) showChatError(data?.error || t('messageSendFailed'));
+    return false;
+  }
+  if (data.data?.queued) {
+    queueLocalMessage({ ...cmd, clientMessageId: data.data.messageId || cmd.clientMessageId }, 'compaction');
+    showToast(t('messageQueuedForCompaction'), 'info', 2600);
+  }
+  return true;
+}
+
 function sendMessage() {
   const message = messageInput.value.trim();
   if (!message && pendingImages.length === 0) return;
@@ -1335,7 +1422,7 @@ function sendMessage() {
   messageInput.value = '';
   messageInput.style.height = 'auto';
 
-  const cmd = { type: 'prompt', message: message || '(see attached image)' };
+  const cmd = { type: 'prompt', clientMessageId: nextClientMessageId(), message: message || '(see attached image)' };
 
   if (pendingImages.length > 0) {
     cmd.images = pendingImages.map(img => {
@@ -1348,17 +1435,22 @@ function sendMessage() {
   pendingFilePaths = [];
   renderAttachmentPreviews();
 
-  if (state.isStreaming) {
-    // Queue it — show as bubble above input
-    messageQueue.push(cmd);
+  if (compactionState.active) {
+    // Send immediately to the server-owned compaction queue. Unlike the old
+    // browser-only queue, this survives a socket reconnect and is acknowledged.
     lastSentMessage = message;
-    renderQueuedMessages();
+    void submitPrompt(cmd).then(ok => { if (!ok && lastSentMessage === message) lastSentMessage = null; });
+    return;
+  }
+
+  if (state.isStreaming) {
+    queueLocalMessage(cmd, 'stream');
+    lastSentMessage = message;
     return;
   }
 
   lastSentMessage = message;
-  messageRenderer.renderUserMessage({ content: message, images: cmd.images });
-  wsClient.send(cmd);
+  void submitPrompt(cmd).then(ok => { if (!ok && lastSentMessage === message) lastSentMessage = null; });
 }
 
 const queuedMessagesEl = document.getElementById('queued-messages');
@@ -1373,13 +1465,18 @@ function renderQueuedMessages() {
   queuedMessagesEl.classList.remove('hidden');
   messageQueue.forEach((cmd, i) => {
     const el = document.createElement('div');
-    el.className = 'queued-msg';
+    el.className = `queued-msg${cmd.status === 'failed' ? ' failed' : ''}`;
+    const label = cmd.status === 'failed'
+      ? t('queueFailed')
+      : cmd.queue === 'compaction' ? t('queueCompaction') : t('queueWaiting');
     el.innerHTML = `
-      <span class="queued-msg-label">Queued</span>
+      <span class="queued-msg-label">${escapeHtml(label)}</span>
       <span class="queued-msg-text">${escapeHtml(cmd.message)}</span>
-      <button class="queued-msg-cancel" title="取消排队">×</button>
+      <button class="queued-msg-cancel" title="${escapeHtml(t('queueRemove'))}">×</button>
     `;
     el.querySelector('.queued-msg-cancel').addEventListener('click', () => {
+      // Server-owned compaction messages may already be accepted. Removing the
+      // local chip only hides its status; it does not pretend to cancel delivery.
       messageQueue.splice(i, 1);
       renderQueuedMessages();
     });
@@ -1394,13 +1491,30 @@ function escapeHtml(text) {
   return div.innerHTML;
 }
 
-function flushQueue() {
-  if (messageQueue.length > 0 && !state.isStreaming) {
-    const cmd = messageQueue.shift();
-    messageRenderer.renderUserMessage({ content: cmd.message, images: cmd.images });
-    renderQueuedMessages();
-    wsClient.send(cmd);
+function markQueuedMessageDelivered(id) {
+  const index = messageQueue.findIndex(cmd => cmd.clientMessageId === id);
+  if (index >= 0) messageQueue.splice(index, 1);
+  renderQueuedMessages();
+}
+
+function markQueuedMessageFailed(id, error) {
+  const item = messageQueue.find(cmd => cmd.clientMessageId === id);
+  if (item) {
+    item.status = 'failed';
+    item.error = error || t('messageSendFailed');
   }
+  renderQueuedMessages();
+  showChatError(error || t('messageSendFailed'));
+}
+
+function flushQueue() {
+  if (compactionState.active || state.isStreaming) return;
+  const index = messageQueue.findIndex(cmd => cmd.queue !== 'compaction' && cmd.status !== 'failed');
+  if (index < 0) return;
+  const [cmd] = messageQueue.splice(index, 1);
+  renderQueuedMessages();
+  lastSentMessage = cmd.message;
+  void submitPrompt(cmd).then(ok => { if (!ok && lastSentMessage === cmd.message) lastSentMessage = null; });
 }
 
 abortBtn.addEventListener('click', () => {
@@ -2278,6 +2392,9 @@ function normalizePlanModeState(value) {
     enabled: mode === 'planning',
     executing: mode === 'executing',
     awaitingAction: !!state.awaitingAction,
+    paused: !!state.paused,
+    pauseReason: state.pauseReason || '',
+    compacting: !!state.compacting,
     todos: Array.isArray(state.todos) ? state.todos : [],
     error: state.error || '',
   };
@@ -2304,8 +2421,10 @@ function updatePlanModeBtn() {
     label = t('planUnavailable');
     title = t('planUnavailableHint');
   } else if (planModeState.executing) {
-    label = total ? t('planExecutingProgress', { done, total }) : t('planExecuting');
-    title = t('planExecutingHint');
+    label = planModeState.paused
+      ? t('planPaused')
+      : total ? t('planExecutingProgress', { done, total }) : t('planExecuting');
+    title = planModeState.paused ? t('planPausedHint') : t('planExecutingHint');
   } else if (planModeState.enabled) {
     label = planModeState.awaitingAction ? t('planReady') : t('planOn');
     title = planModeState.awaitingAction ? t('planReadyHint') : t('planHintOn');
@@ -2314,8 +2433,8 @@ function updatePlanModeBtn() {
   planModeBtn.title = title;
   planModeBtn.disabled = planModeBusy;
   planModeBtn.classList.toggle('active', planModeState.enabled);
-  planModeBtn.classList.toggle('executing', planModeState.executing);
-  planModeBtn.classList.toggle('attention', planModeState.awaitingAction);
+  planModeBtn.classList.toggle('executing', planModeState.executing && !planModeState.paused);
+  planModeBtn.classList.toggle('attention', planModeState.awaitingAction || planModeState.paused);
   planModeBtn.classList.toggle('unavailable', !planModeState.available);
   planModeBtn.setAttribute('aria-pressed', String(planModeState.enabled));
 }
@@ -2394,6 +2513,11 @@ function renderPlanModeMenu() {
     return;
   }
   if (planModeState.executing) {
+    if (planModeState.paused) {
+      planModeMenu.appendChild(planMenuAction('resume', t('planResume'), t('planResumeHint'), { primary: true }));
+    } else {
+      planModeMenu.appendChild(planMenuAction('pause', t('planPause'), t('planPauseHint')));
+    }
     planModeMenu.appendChild(planMenuAction('enable', t('planBackPlanning'), t('planBackPlanningHint')));
     planModeMenu.appendChild(planMenuAction('disable', t('planStop'), t('planStopHint'), { danger: true }));
     return;
@@ -2923,10 +3047,14 @@ function handleMirrorSync(data) {
 
   if (data.contextUsage) applyContextUsage(data.contextUsage);
   else if (sessionChanged) updateTokenUsage();
+  if (data.compactionState) applyCompactionState(data.compactionState);
 
   if (data.tokenSaverEnabled !== undefined) {
     tokenSaverEnabled = !!data.tokenSaverEnabled;
     if (typeof updateTokenSaverBtn === 'function') updateTokenSaverBtn();
+  }
+  if (data.autoCompactionEnabled !== undefined) {
+    toggleAutoCompact?.classList.toggle('on', !!data.autoCompactionEnabled);
   }
 
   const entries = data.entries || [];
@@ -3015,6 +3143,10 @@ wsClient.addEventListener('mirrorHelloOk', (e) => {
   }
   if (data.contextUsage) applyContextUsage(data.contextUsage);
   else if (sessionChanged) updateTokenUsage();
+  if (data.compactionState) applyCompactionState(data.compactionState);
+  if (data.autoCompactionEnabled !== undefined) {
+    toggleAutoCompact?.classList.toggle('on', !!data.autoCompactionEnabled);
+  }
   if (data.planMode) applyPlanModeState(data.planMode);
   else setPlanModeAction('get_state');
   lastSyncSessionFile = data.sessionFile || lastSyncSessionFile;
@@ -3343,12 +3475,13 @@ function workStatusCopy(phase) {
   if (phase === 'thinking') return t('workThinking');
   if (phase === 'writing') return t('workWriting');
   if (phase === 'tool') return activeToolName ? t('workToolNamed', { name: activeToolName }) : t('workTool');
+  if (phase === 'compacting') return t('workCompacting');
   if (phase === 'starting') return t('workStarting');
   return '';
 }
 
 function setWorkPhase(phase, options = {}) {
-  const valid = new Set(['idle', 'starting', 'thinking', 'writing', 'tool']);
+  const valid = new Set(['idle', 'starting', 'thinking', 'writing', 'tool', 'compacting']);
   workPhase = valid.has(phase) ? phase : (state.isStreaming ? 'starting' : 'idle');
   const inputArea = document.querySelector('.input-area');
   if (workPhase === 'idle') {
@@ -3358,7 +3491,7 @@ function setWorkPhase(phase, options = {}) {
       clearInterval(workElapsedTimer);
       workElapsedTimer = null;
     }
-    statusEl?.classList.remove('working', 'thinking', 'writing', 'tool', 'starting');
+    statusEl?.classList.remove('working', 'thinking', 'writing', 'tool', 'starting', 'compacting');
     inputArea?.classList.remove('working');
     statusElapsed?.classList.add('hidden');
     if (statusElapsed) statusElapsed.textContent = '';
@@ -3368,7 +3501,7 @@ function setWorkPhase(phase, options = {}) {
   const authoritativeStart = Number(options.startedAt);
   if (authoritativeStart > 0) workStartedAt = authoritativeStart;
   else if (!workStartedAt) workStartedAt = Date.now();
-  statusEl?.classList.remove('thinking', 'writing', 'tool', 'starting');
+  statusEl?.classList.remove('thinking', 'writing', 'tool', 'starting', 'compacting');
   statusEl?.classList.add('working', workPhase);
   inputArea?.classList.add('working');
   if (statusElapsed) {
@@ -3385,15 +3518,16 @@ function setWorkPhase(phase, options = {}) {
 }
 
 function applyAuthoritativeWorkState(data = {}, shouldUpdateUI = true) {
+  if (data.compactionState) applyCompactionState(data.compactionState, false);
   const serverState = data.workState || {};
-  const busy = typeof data.isStreaming === 'boolean'
+  const busy = compactionState.active || (typeof data.isStreaming === 'boolean'
     ? data.isStreaming
-    : serverState.active === true;
+    : serverState.active === true);
   state.setStreaming(busy);
   if (busy && serverState.phase === 'tool') activeToolName = serverState.toolName || '';
   else if (busy && serverState.phase !== 'tool') activeToolName = '';
-  setWorkPhase(busy ? (serverState.phase || 'starting') : 'idle', {
-    startedAt: serverState.startedAt,
+  setWorkPhase(busy ? (compactionState.active ? 'compacting' : (serverState.phase || 'starting')) : 'idle', {
+    startedAt: compactionState.active ? compactionState.startedAt : serverState.startedAt,
   });
   if (shouldUpdateUI) updateUI();
 }
@@ -3460,7 +3594,7 @@ function updateTokenUsage() {
       total: formatContextSize(contextWindowSize),
       source: sourceLabel,
     });
-    if (pct >= 80) {
+    if (pct >= 80 && !compactionState.active) {
       showCompactButton();
     } else {
       hideCompactButton();
@@ -3481,7 +3615,7 @@ function updateTokenUsage() {
 }
 
 function showCompactButton() {
-  if (document.getElementById('compact-btn')) return;
+  if (compactionState.active || document.getElementById('compact-btn')) return;
   const btn = document.createElement('button');
   btn.id = 'compact-btn';
   btn.className = 'compact-btn';
@@ -3798,10 +3932,15 @@ tokenSaverHeaderBtn?.addEventListener('click', toggleTokenSaver);
 
 // Auto-compaction toggle
 toggleAutoCompact.addEventListener('click', async () => {
-  const isOn = toggleAutoCompact.classList.contains('on');
-  toggleAutoCompact.className = `settings-toggle${isOn ? '' : ' on'}`;
-  const data = await rpcCommand({ type: 'set_auto_compaction', enabled: !isOn });
-  if (data?.success) showToast(`自动整理已${isOn ? '关闭' : '开启'}`, 'success', 2000);
+  const wasOn = toggleAutoCompact.classList.contains('on');
+  toggleAutoCompact.disabled = true;
+  const data = await rpcCommand({ type: 'set_auto_compaction', enabled: !wasOn });
+  toggleAutoCompact.disabled = false;
+  if (data?.success) {
+    const enabled = data.data?.enabled !== false;
+    toggleAutoCompact.classList.toggle('on', enabled);
+    showToast(t(enabled ? 'autoCompactOn' : 'autoCompactOff'), 'success', 2000);
+  }
 });
 
 // Thinking level cycle (settings panel button)
@@ -4149,6 +4288,8 @@ const contextBar = document.getElementById('context-bar');
 const contextLegend = document.getElementById('context-legend');
 const contextVizUsed = document.getElementById('context-viz-used');
 const contextVizTotal = document.getElementById('context-viz-total');
+const contextVizState = document.getElementById('context-viz-state');
+const contextCompactNow = document.getElementById('context-compact-now');
 
 
 function formatTokens(n) {
@@ -4158,6 +4299,15 @@ function formatTokens(n) {
 }
 
 function updateContextViz() {
+  if (contextVizState) {
+    contextVizState.textContent = compactionState.active
+      ? t('contextCompactingQueue', { n: compactionState.queuedPrompts })
+      : t('contextReady');
+  }
+  if (contextCompactNow) {
+    contextCompactNow.disabled = compactionState.active || state.isStreaming;
+    contextCompactNow.textContent = compactionState.active ? t('compactWorkingShort') : t('contextCompactNow');
+  }
   const authoritative = currentContextUsage;
   const total = Number(authoritative?.contextWindow) || contextWindowSize;
   const authoritativeTokens = typeof authoritative?.tokens === 'number' ? authoritative.tokens : null;
@@ -4218,6 +4368,15 @@ function updateContextViz() {
   contextVizUsed.textContent = t('ctxUsedPercent', { pct });
   contextVizTotal.textContent = `${formatTokens(totalUsed)} / ${formatTokens(total)}`;
 }
+
+contextCompactNow?.addEventListener('click', async (event) => {
+  event.stopPropagation();
+  if (contextCompactNow.disabled) return;
+  contextCompactNow.disabled = true;
+  const result = await rpcCommand({ type: 'compact' }, t('compactWorkingShort'));
+  if (!result?.success) contextCompactNow.disabled = false;
+  updateContextViz();
+});
 
 // Toggle on click
 tokenUsageEl.addEventListener('click', (e) => {

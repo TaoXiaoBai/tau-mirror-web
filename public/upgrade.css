@@ -981,6 +981,57 @@ textarea {
   margin-inline: auto;
 }
 
+.compaction-message.compaction-error {
+  color: var(--error);
+}
+
+.queued-msg.failed {
+  border-color: color-mix(in srgb, var(--error) 42%, var(--border));
+  background: color-mix(in srgb, var(--error) 8%, var(--tau-surface));
+}
+
+.queued-msg.failed .queued-msg-label {
+  color: var(--error);
+}
+
+.context-viz-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--tau-divider);
+}
+
+.context-viz-state {
+  min-width: 0;
+  color: var(--text-dim);
+  font-size: 10px;
+}
+
+.context-compact-now {
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--tau-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.context-compact-now:hover:not(:disabled) {
+  border-color: var(--border-hover);
+  color: var(--text-primary);
+}
+
+.context-compact-now:disabled {
+  opacity: 0.58;
+  cursor: default;
+}
+
 /* Tool output and diffs benefit from more horizontal room than prose. */
 .tool-card {
   width: min(100%, var(--tau-panel-width));

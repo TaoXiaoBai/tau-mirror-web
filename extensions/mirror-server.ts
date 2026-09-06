@@ -425,8 +425,12 @@ const MIME_TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
+function agentSettingsPath(): string {
+  return path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"), "settings.json");
+}
+
 function saveTauSetting(key: string, value: any) {
-  const settingsPath = path.join(process.env.HOME || "~", ".pi/agent/settings.json");
+  const settingsPath = agentSettingsPath();
   try {
     const settings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
     if (!settings.tau) settings.tau = {};
@@ -1590,7 +1594,41 @@ export default function (pi: ExtensionAPI) {
 
   let tokenSaverEnabled = false;
   let tokenSaverPreviousThinking = "medium";
-  type MirrorWorkPhase = "idle" | "starting" | "thinking" | "writing" | "tool";
+  let autoCompactionEnabled = true;
+  function readAutoCompactionSetting() {
+    try {
+      const settingsPath = agentSettingsPath();
+      const settings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+      autoCompactionEnabled = settings?.compaction?.enabled !== false;
+    } catch {
+      autoCompactionEnabled = true;
+    }
+    return autoCompactionEnabled;
+  }
+  readAutoCompactionSetting();
+  type MirrorWorkPhase = "idle" | "starting" | "thinking" | "writing" | "tool" | "compacting";
+  type CompactionReason = "manual" | "threshold" | "overflow";
+  let compactionSequence = 0;
+  let compactionState: {
+    active: boolean;
+    operationId: number;
+    reason: CompactionReason;
+    willRetry: boolean;
+    startedAt: number;
+    error: string;
+  } = { active: false, operationId: 0, reason: "manual", willRetry: false, startedAt: 0, error: "" };
+  type QueuedPrompt = {
+    id: string;
+    sessionFile: string;
+    message: string;
+    images?: Array<{ type?: string; data: string; mimeType: string }>;
+    queuedAt: number;
+  };
+  let compactionPromptQueue: QueuedPrompt[] = [];
+  let pendingPromptConfirmations: QueuedPrompt[] = [];
+  const promptConfirmationTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  let compactionFinalizeTimer: ReturnType<typeof setTimeout> | null = null;
+
   let mirrorWorkState: {
     active: boolean;
     phase: MirrorWorkPhase;
@@ -1616,6 +1654,9 @@ export default function (pi: ExtensionAPI) {
   }
 
   function getAuthoritativeWorkState(ctx?: ExtensionContext | null) {
+    if (compactionState.active) {
+      return setMirrorWorkState(true, "compacting", "", false);
+    }
     if (!ctx || ctx.isIdle()) {
       if (mirrorWorkState.active) return setMirrorWorkState(false, "idle", "", false);
       return mirrorWorkState;
@@ -1623,6 +1664,166 @@ export default function (pi: ExtensionAPI) {
     if (!mirrorWorkState.active) return setMirrorWorkState(true, "starting", "", false);
     return mirrorWorkState;
   }
+
+  function publicCompactionState() {
+    return { ...compactionState, queuedPrompts: compactionPromptQueue.length };
+  }
+
+  function broadcastCompactionState(eventType = "compaction_state", extra: Record<string, any> = {}) {
+    broadcast({ type: eventType, ...publicCompactionState(), ...extra });
+  }
+
+  function startCompaction(reason: unknown, willRetry: unknown) {
+    const wasActive = compactionState.active;
+    if (compactionFinalizeTimer) {
+      clearTimeout(compactionFinalizeTimer);
+      compactionFinalizeTimer = null;
+    }
+    if (!compactionState.active) {
+      compactionState = {
+        active: true,
+        operationId: ++compactionSequence,
+        reason: (reason === "threshold" || reason === "overflow" ? reason : "manual") as CompactionReason,
+        willRetry: !!willRetry,
+        startedAt: Date.now(),
+        error: "",
+      };
+    } else {
+      compactionState.reason = (reason === "threshold" || reason === "overflow" ? reason : compactionState.reason) as CompactionReason;
+      compactionState.willRetry = compactionState.willRetry || !!willRetry;
+    }
+    if (!wasActive) {
+      safeRuntimeEmit("tau-plan-mode:compaction", {
+        active: true,
+        reason: compactionState.reason,
+        willRetry: compactionState.willRetry,
+      });
+    }
+    setMirrorWorkState(true, "compacting");
+    broadcastCompactionState(wasActive ? "compaction_state" : "auto_compaction_start");
+  }
+
+  function buildPromptContent(prompt: QueuedPrompt): string | any[] {
+    if (!prompt.images?.length) return prompt.message;
+    const validMimes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+    const content: any[] = [{ type: "text", text: prompt.message || "(see attached image)" }];
+    for (const image of prompt.images) {
+      if (!image?.data || typeof image.data !== "string") continue;
+      const data = image.data.includes(",") ? image.data.slice(image.data.indexOf(",") + 1) : image.data;
+      content.push({
+        type: "image",
+        data,
+        mimeType: validMimes.has(image.mimeType) ? image.mimeType : "image/png",
+      });
+    }
+    return content.some((block) => block.type === "image") ? content : prompt.message;
+  }
+
+  function userMessageText(message: any): string {
+    if (typeof message?.content === "string") return message.content;
+    if (Array.isArray(message?.content)) {
+      return message.content.filter((block: any) => block?.type === "text").map((block: any) => String(block.text || "")).join("\n");
+    }
+    return "";
+  }
+
+  function confirmQueuedPrompt(message: any) {
+    if (message?.role !== "user" || pendingPromptConfirmations.length === 0) return;
+    const text = userMessageText(message);
+    const index = pendingPromptConfirmations.findIndex((prompt) => prompt.message === text);
+    if (index < 0) return;
+    const [prompt] = pendingPromptConfirmations.splice(index, 1);
+    const timer = promptConfirmationTimers.get(prompt.id);
+    if (timer) clearTimeout(timer);
+    promptConfirmationTimers.delete(prompt.id);
+    broadcast({ type: "queued_prompt_delivered", id: prompt.id, queuedPrompts: compactionPromptQueue.length });
+  }
+
+  async function deliverQueuedPrompt(prompt: QueuedPrompt) {
+    const ctx = latestCtx;
+    const currentSessionFile = ctx?.sessionManager.getSessionFile() || "";
+    if (!ctx || prompt.sessionFile !== currentSessionFile) {
+      broadcast({ type: "queued_prompt_failed", id: prompt.id, error: "The active session changed before this queued message could be delivered" });
+      return;
+    }
+    const content = buildPromptContent(prompt);
+    try {
+      pendingPromptConfirmations.push(prompt);
+      promptConfirmationTimers.set(prompt.id, setTimeout(() => {
+        const index = pendingPromptConfirmations.findIndex((item) => item.id === prompt.id);
+        if (index >= 0) pendingPromptConfirmations.splice(index, 1);
+        promptConfirmationTimers.delete(prompt.id);
+        broadcast({ type: "queued_prompt_failed", id: prompt.id, error: "Pi did not confirm the queued message" });
+      }, 15000));
+      if (!ctx.isIdle()) {
+        pi.sendUserMessage(content as any, { deliverAs: "followUp" });
+      } else {
+        pi.sendUserMessage(content as any);
+      }
+    } catch (error: any) {
+      const index = pendingPromptConfirmations.findIndex((item) => item.id === prompt.id);
+      if (index >= 0) pendingPromptConfirmations.splice(index, 1);
+      const timer = promptConfirmationTimers.get(prompt.id);
+      if (timer) clearTimeout(timer);
+      promptConfirmationTimers.delete(prompt.id);
+      broadcast({ type: "queued_prompt_failed", id: prompt.id, error: error?.message || String(error) });
+    }
+  }
+
+  function flushCompactionPromptQueue() {
+    if (compactionState.active || compactionPromptQueue.length === 0) return;
+    // Start exactly one prompt. Once Pi becomes active, later prompts can be
+    // queued as follow-ups; starting several idle prompts concurrently races
+    // model/auth preflight inside Pi.
+    const prompt = compactionPromptQueue.shift();
+    if (prompt) void deliverQueuedPrompt(prompt);
+    broadcastCompactionState();
+  }
+
+  function finishCompaction(details: { reason?: unknown; willRetry?: unknown; error?: unknown; aborted?: unknown; summary?: unknown } = {}) {
+    if (!compactionState.active) return;
+    const completed = {
+      ...compactionState,
+      active: false,
+      reason: (details.reason === "threshold" || details.reason === "overflow" ? details.reason : compactionState.reason) as CompactionReason,
+      willRetry: details.willRetry === undefined ? compactionState.willRetry : !!details.willRetry,
+      error: String(details.error || ""),
+    };
+    compactionState = completed;
+    broadcastCompactionState("auto_compaction_end", {
+      aborted: !!details.aborted,
+      summary: details.summary,
+      contextUsage: latestCtx?.getContextUsage(),
+    });
+    safeRuntimeEmit("tau-plan-mode:compaction", {
+      active: false,
+      reason: completed.reason,
+      willRetry: completed.willRetry,
+      error: completed.error,
+    });
+    const ctx = latestCtx;
+    const continuing = (!!ctx && !ctx.isIdle()) || compactionPromptQueue.length > 0;
+    setMirrorWorkState(continuing, continuing ? "starting" : "idle");
+    flushCompactionPromptQueue();
+  }
+
+  function queuePromptDuringCompaction(command: any, ctx: ExtensionContext) {
+    const queued: QueuedPrompt = {
+      id: String(command.clientMessageId || randomBytes(8).toString("hex")),
+      sessionFile: ctx.sessionManager.getSessionFile() || "",
+      message: String(command.message || ""),
+      images: Array.isArray(command.images) ? command.images : undefined,
+      queuedAt: Date.now(),
+    };
+    compactionPromptQueue.push(queued);
+    broadcastCompactionState();
+    return queued;
+  }
+
+  pi.on("agent_settled" as any, async (_event: any, ctx: ExtensionContext) => {
+    latestCtx = ctx;
+    flushCompactionPromptQueue();
+  });
 
   // HTTP RPC requests are handled concurrently. Serialize model changes so
   // two quick clicks cannot finish out of order and leave Pi on the older one.
@@ -1873,6 +2074,10 @@ export default function (pi: ExtensionAPI) {
       // Keep a compact backend-authoritative work phase. Browser tabs can miss
       // individual lifecycle frames while sleeping, so snapshots and pongs also
       // carry this state for reconciliation.
+      if (eventType === "message_start" && event?.message?.role === "user") {
+        confirmQueuedPrompt(event.message);
+      }
+
       if (eventType === "agent_start" || eventType === "turn_start") {
         setMirrorWorkState(true, "starting");
       } else if (eventType === "message_start" && event?.message?.role === "assistant") {
@@ -1917,33 +2122,43 @@ export default function (pi: ExtensionAPI) {
           ...event,
           contextUsage: ctx.getContextUsage(),
         } });
-        // Send idle after agent_end so clients finalize the last message before
-        // queued input is allowed to flush.
-        setMirrorWorkState(false, "idle");
+        // During automatic compaction agent_end precedes compaction_start/end.
+        // Do not expose a false idle window that lets browser queues race Pi's
+        // compaction lock; snapshots will reconcile once the lifecycle settles.
+        if (compactionState.active) setMirrorWorkState(true, "compacting");
+        else setMirrorWorkState(false, "idle");
       } else {
         broadcast({ type: "event", event: { type: eventType, ...event } });
       }
     });
   }
 
-  // Compaction events use the session-level names in the extension API
+  // Pi's core compaction lifecycle is surfaced through session hooks. Start is
+  // deduplicated against the manual RPC pre-notification; successful completion
+  // is delayed one tick because session_compact fires just before Pi clears its
+  // internal compaction lock. Failures have their own hook.
   pi.on("session_before_compact" as any, async (event: any, ctx: ExtensionContext) => {
     latestCtx = ctx;
-    broadcast({ type: "event", event: {
-      type: "auto_compaction_start",
-      reason: event.reason,       // "manual" | "threshold" | "overflow"
-      willRetry: event.willRetry,
-    }});
+    startCompaction(event.reason, event.willRetry);
   });
 
   pi.on("session_compact" as any, async (event: any, ctx: ExtensionContext) => {
     latestCtx = ctx;
-    broadcast({ type: "event", event: {
-      type: "auto_compaction_end",
+    if (compactionFinalizeTimer) clearTimeout(compactionFinalizeTimer);
+    compactionFinalizeTimer = setTimeout(() => {
+      compactionFinalizeTimer = null;
+      finishCompaction({ reason: event.reason, willRetry: event.willRetry });
+    }, 0);
+  });
+
+  pi.on("session_compact_failed" as any, async (event: any, ctx: ExtensionContext) => {
+    latestCtx = ctx;
+    finishCompaction({
       reason: event.reason,
-      willRetry: event.willRetry,
-      fromExtension: event.fromExtension,
-    }});
+      willRetry: false,
+      aborted: event.aborted,
+      error: event.errorMessage || (event.aborted ? "Compaction cancelled" : "Compaction failed"),
+    });
   });
 
   // Auto-retry events (session-level, registered via pi.on with cast)
@@ -2141,10 +2356,12 @@ export default function (pi: ExtensionAPI) {
       model,
       thinkingLevel,
       tokenSaverEnabled,
+      autoCompactionEnabled,
       sessionName,
       sessionFile,
-      isStreaming: !ctx.isIdle(),
+      isStreaming: compactionState.active || !ctx.isIdle(),
       workState: getAuthoritativeWorkState(ctx),
+      compactionState: publicCompactionState(),
       contextUsage,
       planMode: planModeState,
       entryCount: entries.length,
@@ -2176,8 +2393,9 @@ export default function (pi: ExtensionAPI) {
           sendTo(ws, {
             type: "pong",
             t: command.t || Date.now(),
-            isStreaming: !!ctx && !ctx.isIdle(),
+            isStreaming: compactionState.active || (!!ctx && !ctx.isIdle()),
             workState: getAuthoritativeWorkState(ctx),
+            compactionState: publicCompactionState(),
           });
           break;
         }
@@ -2208,8 +2426,10 @@ export default function (pi: ExtensionAPI) {
               model: ctx.model,
               thinkingLevel: pi.getThinkingLevel(),
               tokenSaverEnabled,
-              isStreaming: !ctx.isIdle(),
+              autoCompactionEnabled,
+              isStreaming: compactionState.active || !ctx.isIdle(),
               workState: getAuthoritativeWorkState(ctx),
+              compactionState: publicCompactionState(),
               contextUsage: ctx.getContextUsage(),
               planMode: planModeState,
               entryCount,
@@ -2223,51 +2443,43 @@ export default function (pi: ExtensionAPI) {
 
         // ─── Prompting ───
         case "prompt": {
-          if (ctx && !ctx.isIdle()) {
-            const behavior = command.streamingBehavior || "steer";
-            if (behavior === "steer") {
-              pi.sendUserMessage(command.message, { deliverAs: "steer" });
+          if (!ctx) {
+            sendTo(ws, error("prompt", "No context available"));
+            break;
+          }
+          if (compactionState.active) {
+            const queued = queuePromptDuringCompaction(command, ctx);
+            sendTo(ws, success("prompt", { accepted: true, queued: true, queue: "compaction", messageId: queued.id }));
+            break;
+          }
+          const prompt: QueuedPrompt = {
+            id: String(command.clientMessageId || randomBytes(8).toString("hex")),
+            sessionFile: ctx.sessionManager.getSessionFile() || "",
+            message: String(command.message || ""),
+            images: Array.isArray(command.images) ? command.images : undefined,
+            queuedAt: Date.now(),
+          };
+          const content = buildPromptContent(prompt);
+          try {
+            if (!ctx.isIdle()) {
+              const behavior = command.streamingBehavior === "followUp" ? "followUp" : "steer";
+              pi.sendUserMessage(content as any, { deliverAs: behavior });
             } else {
-              pi.sendUserMessage(command.message, { deliverAs: "followUp" });
+              pi.sendUserMessage(content as any);
             }
-          } else {
-            // Build content with optional images
-            if (command.images?.length) {
-              const validMimes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
-              const content: any[] = [{ type: "text", text: command.message || "(see attached image)" }];
-              for (const img of command.images) {
-                if (!img.data || typeof img.data !== "string") {
-                  console.error("[mirror-server] Skipping image: missing or invalid data");
-                  continue;
-                }
-                // Strip data URL prefix if accidentally included
-                const data = img.data.includes(",") ? img.data.split(",")[1] : img.data;
-                const mimeType = (validMimes.includes(img.mimeType) ? img.mimeType : "image/png") as "image/png" | "image/jpeg" | "image/gif" | "image/webp";
-                console.log(`[mirror-server] Image: mimeType=${mimeType}, dataLen=${data.length}, rawMimeType=${img.mimeType}`);
-                const imageBlock = {
-                  type: "image" as const,
-                  data: data,
-                  mimeType: mimeType,
-                };
-                // Defensive: verify mimeType is actually set (debug crash where it was missing)
-                if (!imageBlock.mimeType) {
-                  console.error(`[mirror-server] BUG: mimeType is falsy after assignment! img.mimeType=${img.mimeType}, falling back to image/png`);
-                  imageBlock.mimeType = "image/png";
-                }
-                content.push(imageBlock);
-              }
-              // Only send content array if we actually have images, otherwise just text
-              const hasImages = content.some((c: any) => c.type === "image");
-              if (hasImages) {
-                pi.sendUserMessage(content);
-              } else {
-                pi.sendUserMessage(command.message);
-              }
+            sendTo(ws, success("prompt", { accepted: true, queued: false, messageId: prompt.id }));
+          } catch (sendError: any) {
+            // A manual compaction can begin between the state check and submit.
+            // Queue this race instead of acknowledging a message Pi rejected.
+            const message = String(sendError?.message || sendError);
+            if (/compaction is in progress/i.test(message)) {
+              startCompaction("manual", false);
+              const queued = queuePromptDuringCompaction(command, ctx);
+              sendTo(ws, success("prompt", { accepted: true, queued: true, queue: "compaction", messageId: queued.id }));
             } else {
-              pi.sendUserMessage(command.message);
+              sendTo(ws, error("prompt", message));
             }
           }
-          sendTo(ws, success("prompt"));
           break;
         }
 
@@ -2303,11 +2515,15 @@ export default function (pi: ExtensionAPI) {
             break;
           }
           const action = command.type === "toggle_plan_mode" ? "toggle" : String(command.action || "get_state");
-          if (!ctx.isIdle() && action !== "get_state") {
+          if (compactionState.active && action !== "get_state" && action !== "pause") {
+            sendTo(ws, error(command.type, "Context compaction is in progress; wait for it to finish"));
+            break;
+          }
+          if (!ctx.isIdle() && action !== "get_state" && action !== "pause") {
             sendTo(ws, error(command.type, "Pi is busy; wait until the current response finishes"));
             break;
           }
-          const allowed = new Set(["get_state", "enable", "disable", "toggle", "execute", "stay", "refine", "pause_for_model_switch", "resume"]);
+          const allowed = new Set(["get_state", "enable", "disable", "toggle", "execute", "pause", "stay", "refine", "pause_for_model_switch", "resume"]);
           if (!allowed.has(action)) {
             sendTo(ws, error(command.type, "Unknown Plan Mode action"));
             break;
@@ -2333,12 +2549,13 @@ export default function (pi: ExtensionAPI) {
             model,
             thinkingLevel: pi.getThinkingLevel(),
             tokenSaverEnabled,
-            isStreaming: !ctx.isIdle(),
+            isStreaming: compactionState.active || !ctx.isIdle(),
             workState: getAuthoritativeWorkState(ctx),
+            compactionState: publicCompactionState(),
             contextUsage: ctx.getContextUsage(),
             sessionFile: ctx.sessionManager.getSessionFile(),
             sessionName: pi.getSessionName(),
-            autoCompactionEnabled: true, // Extension can't easily check this
+            autoCompactionEnabled,
             planMode: planModeState,
           };
           sendTo(ws, success("get_state", state));
@@ -2661,27 +2878,47 @@ export default function (pi: ExtensionAPI) {
         }
 
         case "set_auto_compaction": {
-          // Extension can't easily toggle auto-compaction
-          // Just acknowledge
-          sendTo(ws, success("set_auto_compaction"));
+          autoCompactionEnabled = command.enabled !== false;
+          try {
+            const settingsPath = agentSettingsPath();
+            const settings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+            settings.compaction = { ...(settings.compaction || {}), enabled: autoCompactionEnabled };
+            fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
+            broadcast({ type: "auto_compaction_setting", enabled: autoCompactionEnabled });
+            sendTo(ws, success("set_auto_compaction", { enabled: autoCompactionEnabled }));
+          } catch (settingError: any) {
+            readAutoCompactionSetting();
+            sendTo(ws, error("set_auto_compaction", settingError?.message || String(settingError)));
+          }
           break;
         }
 
         case "compact": {
-          if (ctx) {
-            // Broadcast compaction start to all clients
-            broadcast({ type: "auto_compaction_start" });
-            ctx.compact({
-              customInstructions: command.customInstructions,
-              onComplete: (result: any) => {
-                broadcast({ type: "auto_compaction_end", summary: result?.summary });
-              },
-              onError: (err: any) => {
-                broadcast({ type: "auto_compaction_end", summary: `Error: ${err.message}` });
-              },
-            });
+          if (!ctx) {
+            sendTo(ws, error("compact", "No context available"));
+            break;
           }
-          sendTo(ws, success("compact"));
+          if (compactionState.active) {
+            sendTo(ws, success("compact", { started: false, alreadyRunning: true, ...publicCompactionState() }));
+            break;
+          }
+          startCompaction("manual", false);
+          ctx.compact({
+            customInstructions: command.customInstructions,
+            onComplete: (result: any) => {
+              // New Pi versions emit session_compact first. Keep this callback
+              // as a compatibility fallback for versions without that hook.
+              if (compactionFinalizeTimer) clearTimeout(compactionFinalizeTimer);
+              compactionFinalizeTimer = setTimeout(() => {
+                compactionFinalizeTimer = null;
+                finishCompaction({ reason: "manual", summary: result?.summary });
+              }, 0);
+            },
+            onError: (err: any) => {
+              finishCompaction({ reason: "manual", error: err?.message || String(err) });
+            },
+          });
+          sendTo(ws, success("compact", { started: true, ...publicCompactionState() }));
           break;
         }
 
@@ -3900,8 +4137,9 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       // mirror snapshot is being prepared.
       sendTo(ws, {
         type: "state",
-        isStreaming: !!latestCtx && !latestCtx.isIdle(),
+        isStreaming: compactionState.active || (!!latestCtx && !latestCtx.isIdle()),
         workState: getAuthoritativeWorkState(latestCtx),
+        compactionState: publicCompactionState(),
         mode: "mirror",
       });
 
@@ -4097,6 +4335,17 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
   // Cleanup on shutdown
   // ═══════════════════════════════════════
   pi.on("session_shutdown", async () => {
+    // Never carry queued Web prompts into a replacement session. They are tied
+    // to the sessionFile captured when the browser submitted them.
+    compactionPromptQueue = [];
+    pendingPromptConfirmations = [];
+    for (const timer of promptConfirmationTimers.values()) clearTimeout(timer);
+    promptConfirmationTimers.clear();
+    compactionState.active = false;
+    if (compactionFinalizeTimer) {
+      clearTimeout(compactionFinalizeTimer);
+      compactionFinalizeTimer = null;
+    }
     // Invalidate first: terminate()/close() schedules WebSocket callbacks, and
     // none of those callbacks may touch the old pi API after this hook returns.
     runtimeActive = false;

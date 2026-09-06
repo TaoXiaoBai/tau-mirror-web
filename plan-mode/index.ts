@@ -29,10 +29,11 @@ interface PlanModeState {
 	todos?: TodoItem[];
 	executing?: boolean;
 	awaitingAction?: boolean;
+	pauseReason?: string;
 	toolsBeforePlanMode?: string[];
 }
 
-type PlanModeAction = "get_state" | "enable" | "disable" | "toggle" | "execute" | "stay" | "refine" | "pause_for_model_switch" | "resume";
+type PlanModeAction = "get_state" | "enable" | "disable" | "toggle" | "execute" | "pause" | "stay" | "refine" | "pause_for_model_switch" | "resume";
 
 interface PlanModeControl {
 	action?: PlanModeAction;
@@ -63,6 +64,10 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	let webClientCount = 0;
 	let executionContinuationPending = false;
 	let executionNoProgressTurns = 0;
+	let executionPauseReason = "";
+	let compactionActive = false;
+	let compactionManagedByTau = false;
+	let continuationAfterCompaction = false;
 
 	// Publish a complete, authoritative snapshot. requestId lets Tau distinguish
 	// a confirmed state transition from an unrelated progress update.
@@ -73,6 +78,9 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			enabled: planModeEnabled,
 			executing: executionMode,
 			awaitingAction,
+			paused: !!executionPauseReason,
+			pauseReason: executionPauseReason,
+			compacting: compactionActive,
 			todos: todoItems.map((item) => ({ ...item })),
 			requestId,
 			...(error ? { error } : {}),
@@ -146,7 +154,11 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	}
 
 	function continueExecution(): void {
-		if (!executionMode || executionContinuationPending) return;
+		if (!executionMode || executionContinuationPending || executionPauseReason) return;
+		if (compactionActive) {
+			continuationAfterCompaction = true;
+			return;
+		}
 		const remaining = todoItems.filter((item) => !item.completed);
 		if (remaining.length === 0) return;
 		executionContinuationPending = true;
@@ -170,6 +182,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			todos: todoItems,
 			executing: executionMode,
 			awaitingAction,
+			pauseReason: executionPauseReason,
 			toolsBeforePlanMode,
 		});
 	}
@@ -180,6 +193,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		executionMode = false;
 		executionContinuationPending = false;
 		executionNoProgressTurns = 0;
+		executionPauseReason = "";
+		continuationAfterCompaction = false;
 		awaitingAction = false;
 		if (!enabled) todoItems = [];
 
@@ -225,6 +240,19 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	pi.events.on("tau-plan-mode:clients", (value: unknown) => {
 		webClientCount = Math.max(0, Number(value) || 0);
 	});
+	pi.events.on("tau-plan-mode:compaction", (payload: unknown) => {
+		const active = !!(payload as { active?: boolean } | undefined)?.active;
+		compactionManagedByTau = active;
+		compactionActive = active;
+		if (active && executionMode) continuationAfterCompaction = true;
+		emitPlanModeState();
+		// Manual compaction can finish while there is no agent lifecycle event to
+		// produce agent_settled. Resume the preserved execution explicitly.
+		if (!active && continuationAfterCompaction && executionMode && !executionPauseReason) {
+			continuationAfterCompaction = false;
+			queueMicrotask(() => continueExecution());
+		}
+	});
 	pi.events.on("tau-plan-mode:request-state", (payload: unknown) => {
 		emitPlanModeState((payload as { requestId?: string } | undefined)?.requestId);
 	});
@@ -249,6 +277,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				executionMode = true;
 				executionContinuationPending = false;
 				executionNoProgressTurns = 0;
+				executionPauseReason = "";
+				continuationAfterCompaction = false;
 				awaitingAction = false;
 				restoreNormalModeTools();
 				updateStatus(activeCtx);
@@ -259,6 +289,13 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 					content: `Execute the entire plan.\n\nRemaining steps:\n${remainingList}\n\nStart with: ${firstTodoItem.text}\nContinue automatically through every remaining step; do not stop to ask the user to type \"continue\" between steps. After completing each step, include its [DONE:n] marker.`,
 					display: true,
 				}, { triggerTurn: true, deliverAs: "followUp" });
+			} else if (action === "pause") {
+				if (!executionMode) throw new Error("Plan execution is not active");
+				executionPauseReason = "user";
+				executionContinuationPending = true;
+				continuationAfterCompaction = false;
+				persistState();
+				updateStatus(activeCtx);
 			} else if (action === "refine") {
 				const instruction = String(control.instruction || "").trim();
 				if (!planModeEnabled || todoItems.length === 0) throw new Error("There is no plan to refine yet");
@@ -279,6 +316,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				// the current plan/progress and continue on the newly selected model.
 				if (!planModeEnabled && !executionMode) throw new Error("Plan mode is not active");
 				awaitingAction = false;
+				executionPauseReason = "";
 				executionContinuationPending = true;
 				// An aborted partial turn has no reliable [DONE:n] marker; do not
 				// count it toward the no-progress safety pause.
@@ -396,6 +434,35 @@ After completing each step, include its [DONE:n] marker.`,
 		}
 	});
 
+	pi.on("session_before_compact", async () => {
+		compactionActive = true;
+		if (executionMode) continuationAfterCompaction = true;
+		emitPlanModeState();
+	});
+
+	pi.on("session_compact", async () => {
+		// Tau emits a post-lock completion event and owns resume scheduling when
+		// connected. Terminal-only sessions wait one task so Pi can clear its
+		// internal compaction controller before a new execution turn starts.
+		if (compactionManagedByTau) return;
+		compactionActive = false;
+		emitPlanModeState();
+		if (continuationAfterCompaction && executionMode && !executionPauseReason) {
+			continuationAfterCompaction = false;
+			setTimeout(() => continueExecution(), 0);
+		}
+	});
+
+	pi.on("session_compact_failed", async () => {
+		if (compactionManagedByTau) return;
+		compactionActive = false;
+		emitPlanModeState();
+		if (continuationAfterCompaction && executionMode && !executionPauseReason) {
+			continuationAfterCompaction = false;
+			setTimeout(() => continueExecution(), 0);
+		}
+	});
+
 	pi.on("turn_start", async () => {
 		if (executionContinuationPending) executionContinuationPending = false;
 		else if (executionMode) executionNoProgressTurns = 0;
@@ -419,7 +486,12 @@ After completing each step, include its [DONE:n] marker.`,
 	// A completed assistant response ends a normal Pi run even when plan steps
 	// remain. Once Pi is truly idle, schedule the next execution turn ourselves.
 	pi.on("agent_settled", async (_event, ctx) => {
-		if (!executionMode || todoItems.length === 0) return;
+		if (!executionMode || todoItems.length === 0 || executionPauseReason) return;
+		if (compactionActive) {
+			continuationAfterCompaction = true;
+			return;
+		}
+		continuationAfterCompaction = false;
 		if (todoItems.every((t) => t.completed)) {
 			const completedList = todoItems.map((t) => `~~${t.text}~~`).join("\n");
 			pi.sendMessage(
@@ -429,14 +501,17 @@ After completing each step, include its [DONE:n] marker.`,
 			executionMode = false;
 			executionContinuationPending = false;
 			executionNoProgressTurns = 0;
+			executionPauseReason = "";
+			continuationAfterCompaction = false;
 			awaitingAction = false;
 			todoItems = [];
 			updateStatus(ctx);
 			persistState();
 			return;
 		}
-		// Avoid an unbounded paid loop if a model repeatedly ignores progress
-		// markers. Normal successful steps reset this counter in turn_end.
+		// Avoid an unbounded paid loop if a model repeatedly reports no detectable
+		// progress. Explicit markers, checked steps, and localized completion text
+		// all reset this counter in turn_end.
 		if (executionNoProgressTurns >= 3) {
 			pi.sendMessage(
 				{
@@ -446,8 +521,9 @@ After completing each step, include its [DONE:n] marker.`,
 				},
 				{ triggerTurn: false },
 			);
-			executionMode = false;
+			executionPauseReason = "no-progress";
 			executionContinuationPending = false;
+			continuationAfterCompaction = false;
 			awaitingAction = false;
 			updateStatus(ctx);
 			persistState();
@@ -502,6 +578,8 @@ After completing each step, include its [DONE:n] marker.`,
 			executionMode = true;
 			executionContinuationPending = false;
 			executionNoProgressTurns = 0;
+			executionPauseReason = "";
+			continuationAfterCompaction = false;
 			awaitingAction = false;
 			restoreNormalModeTools();
 			updateStatus(ctx);
@@ -552,6 +630,7 @@ After completing each step, include its [DONE:n] marker.`;
 			todoItems = planModeEntry.data.todos ?? todoItems;
 			executionMode = planModeEntry.data.executing ?? executionMode;
 			awaitingAction = planModeEntry.data.awaitingAction ?? awaitingAction;
+			executionPauseReason = planModeEntry.data.pauseReason ?? executionPauseReason;
 			toolsBeforePlanMode = planModeEntry.data.toolsBeforePlanMode ?? toolsBeforePlanMode;
 		}
 
