@@ -90,7 +90,7 @@ The web UI mirrors Pi's authoritative Plan Mode state. It supports planning, exe
 
 ### Context compaction
 
-Manual compaction, threshold compaction, and overflow recovery expose an authoritative backend state. Messages can still be submitted from the web while compaction runs: Tau confirms them into a server-owned queue, delivers them to Pi in order afterward, and reports delivery failures instead of showing a false success. The **Settings → Conversation** auto-compaction toggle now persists Pi's real `compaction.enabled` setting.
+Manual compaction, threshold compaction, and overflow recovery expose an authoritative backend state. Messages can still be submitted from the web while compaction runs: Tau confirms them into a server-owned queue, delivers them to Pi in order afterward, and reports delivery failures instead of showing a false success. On completion, Tau immediately shows Pi's `estimatedTokensAfter` as a labeled post-compaction estimate, then replaces it with fresh authoritative usage after the next model response instead of retaining the old pre-compaction number. The **Settings → Conversation** auto-compaction toggle persists Pi's real `compaction.enabled` setting.
 
 ### Save tokens
 

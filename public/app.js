@@ -769,7 +769,6 @@ function applyCompactionState(value = {}, renderLifecycle = true) {
     queuedPrompts: Math.max(0, Number(value.queuedPrompts) || 0),
     error: String(value.error || ''),
   };
-  if (!contextViz?.classList.contains('hidden')) updateContextViz();
   if (compactionState.active) hideCompactButton();
   if (compactionState.active) {
     if (renderLifecycle && !wasActive) handleCompactionStart(compactionState);
@@ -779,9 +778,11 @@ function applyCompactionState(value = {}, renderLifecycle = true) {
   } else {
     if (renderLifecycle && wasActive) handleCompactionEnd(compactionState);
     if (value.contextUsage) applyContextUsage(value.contextUsage);
+    if (wasActive) void refreshContextUsageAfterCompaction(compactionState.operationId);
     // The authoritative work-state event/snapshot decides whether an automatic
     // retry or a queued prompt keeps Pi busy after compaction.
   }
+  if (!contextViz?.classList.contains('hidden')) updateContextViz();
 }
 
 function handleCompactionStart(event) {
@@ -1588,6 +1589,18 @@ async function rpcCommand(cmd, statusMsg) {
     showToast(message, 'error', 4500);
     return { success: false, error: message };
   }
+}
+
+async function refreshContextUsageAfterCompaction(expectedOperationId) {
+  // The completion frame normally carries estimatedTokensAfter. Pull state
+  // again after Pi has released the compaction lock so delayed/missed frames
+  // cannot leave the browser on the pre-compaction value.
+  await new Promise(resolve => setTimeout(resolve, 60));
+  const result = await rpcCommand({ type: 'get_state' });
+  if (!result?.success || (expectedOperationId && compactionState.active && compactionState.operationId !== expectedOperationId)) return;
+  if (result.data?.compactionState) applyCompactionState(result.data.compactionState, false);
+  if (result.data?.contextUsage) applyContextUsage(result.data.contextUsage);
+  updateContextViz();
 }
 
 async function rpcExportHtml() {
@@ -3565,15 +3578,20 @@ function updateCostDisplay() {
 function applyContextUsage(usage) {
   if (!usage || typeof usage !== 'object') return;
   currentContextUsage = { ...usage };
+  // `tokens: null` is an explicit authoritative unknown after compaction. Do
+  // not fall back to pre-compaction provider usage. When available, Tau's
+  // backend supplies estimatedAfterCompaction until a fresh provider turn.
   if (typeof usage.tokens === 'number') lastInputTokens = usage.tokens;
+  else lastInputTokens = 0;
   if (Number(usage.contextWindow) > 0) contextWindowSize = Number(usage.contextWindow);
   updateTokenUsage();
 }
 
 function getDisplayedContextTokens() {
-  return typeof currentContextUsage?.tokens === 'number'
-    ? currentContextUsage.tokens
-    : lastInputTokens;
+  if (currentContextUsage && Object.hasOwn(currentContextUsage, 'tokens')) {
+    return typeof currentContextUsage.tokens === 'number' ? currentContextUsage.tokens : 0;
+  }
+  return lastInputTokens;
 }
 
 function updateTokenUsage() {
@@ -3588,7 +3606,9 @@ function updateTokenUsage() {
     } else if (pct >= 60) {
       tokenUsageEl.classList.add('warning');
     }
-    const sourceLabel = contextSourceCopy({ contextSource: contextWindowSource }).detail;
+    const sourceLabel = currentContextUsage?.estimatedAfterCompaction
+      ? t('ctxPostCompactEstimate')
+      : contextSourceCopy({ contextSource: contextWindowSource }).detail;
     tokenUsageEl.title = t('ctxTitle', {
       used: `${(displayedTokens / 1000).toFixed(1)}K`,
       total: formatContextSize(contextWindowSize),
@@ -4311,6 +4331,7 @@ function updateContextViz() {
   const authoritative = currentContextUsage;
   const total = Number(authoritative?.contextWindow) || contextWindowSize;
   const authoritativeTokens = typeof authoritative?.tokens === 'number' ? authoritative.tokens : null;
+  const estimateLabel = authoritative?.estimatedAfterCompaction ? t('ctxPostCompactEstimateShort') : '';
   if (!total) {
     contextBar.innerHTML = '';
     contextLegend.innerHTML = `<div class="context-legend-item"><span>${t('ctxUnknown')}</span></div>`;
@@ -4365,7 +4386,7 @@ function updateContextViz() {
 
   // Footer
   const pct = Math.round((totalUsed / total) * 100);
-  contextVizUsed.textContent = t('ctxUsedPercent', { pct });
+  contextVizUsed.textContent = `${t('ctxUsedPercent', { pct })}${estimateLabel ? ` · ${estimateLabel}` : ''}`;
   contextVizTotal.textContent = `${formatTokens(totalUsed)} / ${formatTokens(total)}`;
 }
 

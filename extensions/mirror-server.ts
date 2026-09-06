@@ -1616,7 +1616,18 @@ export default function (pi: ExtensionAPI) {
     willRetry: boolean;
     startedAt: number;
     error: string;
-  } = { active: false, operationId: 0, reason: "manual", willRetry: false, startedAt: 0, error: "" };
+    estimatedTokensAfter: number | null;
+    contextWindow: number;
+  } = {
+    active: false,
+    operationId: 0,
+    reason: "manual",
+    willRetry: false,
+    startedAt: 0,
+    error: "",
+    estimatedTokensAfter: null,
+    contextWindow: 0,
+  };
   type QueuedPrompt = {
     id: string;
     sessionFile: string;
@@ -1666,7 +1677,30 @@ export default function (pi: ExtensionAPI) {
   }
 
   function publicCompactionState() {
-    return { ...compactionState, queuedPrompts: compactionPromptQueue.length };
+    const { contextWindow: _contextWindow, ...publicState } = compactionState;
+    return { ...publicState, queuedPrompts: compactionPromptQueue.length };
+  }
+
+  function currentContextUsage(ctx?: ExtensionContext | null) {
+    const usage = ctx?.getContextUsage();
+    if (typeof usage?.tokens === "number") {
+      // A post-compaction provider turn now supplies a fresher estimate. While
+      // compaction itself is active, however, Pi may still expose the old turn.
+      if (!compactionState.active) compactionState.estimatedTokensAfter = null;
+      return usage;
+    }
+    if (compactionState.estimatedTokensAfter !== null) {
+      const contextWindow = Number(usage?.contextWindow || compactionState.contextWindow || ctx?.model?.contextWindow) || 0;
+      if (contextWindow > 0) {
+        return {
+          tokens: compactionState.estimatedTokensAfter,
+          contextWindow,
+          percent: (compactionState.estimatedTokensAfter / contextWindow) * 100,
+          estimatedAfterCompaction: true,
+        };
+      }
+    }
+    return usage;
   }
 
   function broadcastCompactionState(eventType = "compaction_state", extra: Record<string, any> = {}) {
@@ -1687,6 +1721,8 @@ export default function (pi: ExtensionAPI) {
         willRetry: !!willRetry,
         startedAt: Date.now(),
         error: "",
+        estimatedTokensAfter: null,
+        contextWindow: Number(latestCtx?.model?.contextWindow) || 0,
       };
     } else {
       compactionState.reason = (reason === "threshold" || reason === "overflow" ? reason : compactionState.reason) as CompactionReason;
@@ -1780,7 +1816,7 @@ export default function (pi: ExtensionAPI) {
     broadcastCompactionState();
   }
 
-  function finishCompaction(details: { reason?: unknown; willRetry?: unknown; error?: unknown; aborted?: unknown; summary?: unknown } = {}) {
+  function finishCompaction(details: { reason?: unknown; willRetry?: unknown; error?: unknown; aborted?: unknown; summary?: unknown; estimatedTokensAfter?: unknown; tokensBefore?: unknown } = {}) {
     if (!compactionState.active) return;
     const completed = {
       ...compactionState,
@@ -1790,10 +1826,27 @@ export default function (pi: ExtensionAPI) {
       error: String(details.error || ""),
     };
     compactionState = completed;
+    const authoritativeUsage = latestCtx?.getContextUsage();
+    const estimatedTokensAfter = typeof details.estimatedTokensAfter === "number"
+      ? details.estimatedTokensAfter
+      : Number.NaN;
+    const contextWindow = Number(authoritativeUsage?.contextWindow || latestCtx?.model?.contextWindow) || 0;
+    compactionState.estimatedTokensAfter = Number.isFinite(estimatedTokensAfter) && estimatedTokensAfter >= 0 ? estimatedTokensAfter : null;
+    compactionState.contextWindow = contextWindow;
+    const immediateUsage = Number.isFinite(estimatedTokensAfter) && estimatedTokensAfter >= 0 && contextWindow > 0
+      ? {
+          tokens: estimatedTokensAfter,
+          contextWindow,
+          percent: (estimatedTokensAfter / contextWindow) * 100,
+          estimatedAfterCompaction: true,
+        }
+      : authoritativeUsage;
     broadcastCompactionState("auto_compaction_end", {
       aborted: !!details.aborted,
       summary: details.summary,
-      contextUsage: latestCtx?.getContextUsage(),
+      tokensBefore: Number(details.tokensBefore) || undefined,
+      estimatedTokensAfter: Number.isFinite(estimatedTokensAfter) ? estimatedTokensAfter : undefined,
+      contextUsage: immediateUsage,
     });
     safeRuntimeEmit("tau-plan-mode:compaction", {
       active: false,
@@ -2108,19 +2161,19 @@ export default function (pi: ExtensionAPI) {
           type: eventType,
           ...event,
           thinkingLevel: pi.getThinkingLevel(),
-          contextUsage: ctx.getContextUsage(),
+          contextUsage: currentContextUsage(ctx),
         } });
       } else if (eventType === "thinking_level_select") {
         broadcast({ type: "event", event: {
           type: eventType,
           ...event,
-          contextUsage: ctx.getContextUsage(),
+          contextUsage: currentContextUsage(ctx),
         } });
       } else if (eventType === "agent_end") {
         broadcast({ type: "event", event: {
           type: eventType,
           ...event,
-          contextUsage: ctx.getContextUsage(),
+          contextUsage: currentContextUsage(ctx),
         } });
         // During automatic compaction agent_end precedes compaction_start/end.
         // Do not expose a false idle window that lets browser queues race Pi's
@@ -2348,7 +2401,7 @@ export default function (pi: ExtensionAPI) {
     const thinkingLevel = pi.getThinkingLevel();
     const sessionName = pi.getSessionName();
     const sessionFile = ctx.sessionManager.getSessionFile();
-    const contextUsage = ctx.getContextUsage();
+    const contextUsage = currentContextUsage(ctx);
 
     return {
       type: "mirror_sync",
@@ -2430,7 +2483,7 @@ export default function (pi: ExtensionAPI) {
               isStreaming: compactionState.active || !ctx.isIdle(),
               workState: getAuthoritativeWorkState(ctx),
               compactionState: publicCompactionState(),
-              contextUsage: ctx.getContextUsage(),
+              contextUsage: currentContextUsage(ctx),
               planMode: planModeState,
               entryCount,
               entrySig,
@@ -2552,7 +2605,7 @@ export default function (pi: ExtensionAPI) {
             isStreaming: compactionState.active || !ctx.isIdle(),
             workState: getAuthoritativeWorkState(ctx),
             compactionState: publicCompactionState(),
-            contextUsage: ctx.getContextUsage(),
+            contextUsage: currentContextUsage(ctx),
             sessionFile: ctx.sessionManager.getSessionFile(),
             sessionName: pi.getSessionName(),
             autoCompactionEnabled,
@@ -2835,7 +2888,7 @@ export default function (pi: ExtensionAPI) {
             sendTo(ws, error("get_session_stats", "No context available"));
             break;
           }
-          const usage = ctx.getContextUsage();
+          const usage = currentContextUsage(ctx);
           const entries = ctx.sessionManager.getEntries();
           let userMessages = 0, assistantMessages = 0, toolCalls = 0;
           for (const e of entries) {
@@ -2911,7 +2964,12 @@ export default function (pi: ExtensionAPI) {
               if (compactionFinalizeTimer) clearTimeout(compactionFinalizeTimer);
               compactionFinalizeTimer = setTimeout(() => {
                 compactionFinalizeTimer = null;
-                finishCompaction({ reason: "manual", summary: result?.summary });
+                finishCompaction({
+                reason: "manual",
+                summary: result?.summary,
+                tokensBefore: result?.tokensBefore,
+                estimatedTokensAfter: result?.estimatedTokensAfter,
+              });
               }, 0);
             },
             onError: (err: any) => {
