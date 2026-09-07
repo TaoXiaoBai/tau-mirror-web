@@ -1714,14 +1714,9 @@ export default function (pi: ExtensionAPI) {
         setCompactionStage("completed", {}, false);
         return usage;
       }
-      if (compactionState.estimatedTokensAfter !== null && contextWindow > 0) {
-        return {
-          tokens: compactionState.estimatedTokensAfter,
-          contextWindow,
-          percent: (compactionState.estimatedTokensAfter / contextWindow) * 100,
-          estimatedAfterCompaction: true,
-        };
-      }
+      // The estimate remains available in compactionState for the lifecycle
+      // row, but must not masquerade as live header/context usage. Pi has no
+      // authoritative post-compaction count until a new assistant turn exists.
       // Pi can briefly retain the pre-compaction provider count. Mark it
       // explicitly unknown instead of presenting stale usage as current.
       return { tokens: null, contextWindow, awaitingFreshUsage: true };
@@ -1729,16 +1724,6 @@ export default function (pi: ExtensionAPI) {
     if (typeof usage?.tokens === "number") {
       compactionState.estimatedTokensAfter = null;
       return usage;
-    }
-    if (compactionState.estimatedTokensAfter !== null) {
-      if (contextWindow > 0) {
-        return {
-          tokens: compactionState.estimatedTokensAfter,
-          contextWindow,
-          percent: (compactionState.estimatedTokensAfter / contextWindow) * 100,
-          estimatedAfterCompaction: true,
-        };
-      }
     }
     return usage;
   }
@@ -1980,16 +1965,9 @@ export default function (pi: ExtensionAPI) {
       continuityAnchor = null;
       compactionState.continuityAnchors = 0;
     }
-    const immediateUsage = Number.isFinite(estimatedTokensAfter) && estimatedTokensAfter >= 0 && contextWindow > 0
-      ? {
-          tokens: estimatedTokensAfter,
-          contextWindow,
-          percent: (estimatedTokensAfter / contextWindow) * 100,
-          estimatedAfterCompaction: true,
-        }
-      : (completed.error
-          ? authoritativeUsage
-          : { tokens: null, contextWindow, awaitingFreshUsage: true });
+    const immediateUsage = completed.error
+      ? authoritativeUsage
+      : { tokens: null, contextWindow, awaitingFreshUsage: true };
     broadcastCompactionState("auto_compaction_end", {
       aborted: !!details.aborted,
       summary: details.summary,

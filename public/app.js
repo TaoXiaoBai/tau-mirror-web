@@ -138,9 +138,13 @@ if (!Number.isFinite(manualContentWidth)) manualContentWidth = null;
 
 function maxAvailableContentWidth() {
   if (!mainContainer) return CONTENT_WIDTH_MAX;
-  const style = getComputedStyle(document.documentElement);
-  const gutter = Number.parseFloat(style.getPropertyValue('--tau-page-gutter')) || 16;
-  return Math.max(320, Math.floor(mainContainer.clientWidth - gutter * 2));
+  // Read resolved layout padding, not the raw `clamp(...)` custom property.
+  // parseFloat('--tau-page-gutter') silently fell back to 16px and made the
+  // drag target wider than the actual message/composer content box.
+  const layoutStyle = getComputedStyle(messagesContainer || mainContainer);
+  const left = Number.parseFloat(layoutStyle.paddingLeft) || 0;
+  const right = Number.parseFloat(layoutStyle.paddingRight) || 0;
+  return Math.max(320, Math.floor(mainContainer.clientWidth - left - right));
 }
 
 function updateContentWidthControls() {
@@ -156,18 +160,21 @@ function updateContentWidthControls() {
   document.documentElement.classList.toggle('content-width-manual', manualContentWidth !== null);
 }
 
-function applyContentWidth(width, persist = true) {
+function applyContentWidth(width, persist = true, interactive = false) {
   if (width === null || !Number.isFinite(Number(width))) {
     manualContentWidth = null;
     document.documentElement.style.removeProperty('--tau-content-width-manual');
     if (persist) localStorage.removeItem(CONTENT_WIDTH_KEY);
   } else {
-    manualContentWidth = Math.round(Math.max(CONTENT_WIDTH_MIN, Math.min(CONTENT_WIDTH_MAX, Number(width))));
+    const available = Math.min(CONTENT_WIDTH_MAX, maxAvailableContentWidth());
+    manualContentWidth = Math.round(Math.max(CONTENT_WIDTH_MIN, Math.min(available, Number(width))));
     document.documentElement.style.setProperty('--tau-content-width-manual', `${manualContentWidth}px`);
     if (persist) localStorage.setItem(CONTENT_WIDTH_KEY, String(manualContentWidth));
   }
-  updateContentWidthControls();
-  scheduleObstructionLayoutUpdate();
+  if (!interactive) {
+    updateContentWidthControls();
+    scheduleObstructionLayoutUpdate();
+  }
 }
 
 requestAnimationFrame(() => applyContentWidth(manualContentWidth, false));
@@ -178,22 +185,47 @@ conversationResizeHandles.forEach((handle) => {
   handle.addEventListener('pointerdown', (event) => {
     if (event.button !== 0 || window.matchMedia('(max-width: 1024px)').matches) return;
     event.preventDefault();
-    handle.setPointerCapture?.(event.pointerId);
+    const pointerId = event.pointerId;
+    const isLeftEdge = handle.classList.contains('conversation-resize-handle-left');
+    const rect = mainContainer.getBoundingClientRect();
+    const center = rect.left + rect.width / 2;
+    const dragMaximum = Math.min(CONTENT_WIDTH_MAX, maxAvailableContentWidth());
+    let pendingX = event.clientX;
+    let dragFrame = 0;
     document.body.classList.add('resizing-conversation');
+
+    const paintDrag = () => {
+      dragFrame = 0;
+      const requested = isLeftEdge ? (center - pendingX) * 2 : (pendingX - center) * 2;
+      // The drag loop performs one style write only. Re-reading computed style
+      // and synchronizing settings controls on every pointer frame caused the
+      // composer to trail behind the handle.
+      manualContentWidth = Math.round(Math.max(CONTENT_WIDTH_MIN, Math.min(dragMaximum, requested)));
+      document.documentElement.style.setProperty('--tau-content-width-manual', `${manualContentWidth}px`);
+      document.body.classList.add('content-width-manual');
+      document.documentElement.classList.add('content-width-manual');
+    };
     const move = (moveEvent) => {
-      const rect = mainContainer.getBoundingClientRect();
-      const center = rect.left + rect.width / 2;
-      applyContentWidth(Math.abs(moveEvent.clientX - center) * 2);
+      if (moveEvent.pointerId !== pointerId) return;
+      pendingX = moveEvent.clientX;
+      if (!dragFrame) dragFrame = requestAnimationFrame(paintDrag);
     };
-    const finish = () => {
-      handle.removeEventListener('pointermove', move);
-      handle.removeEventListener('pointerup', finish);
-      handle.removeEventListener('pointercancel', finish);
+    const finish = (finishEvent) => {
+      if (finishEvent.pointerId !== pointerId) return;
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      if (dragFrame) {
+        cancelAnimationFrame(dragFrame);
+        paintDrag();
+      }
       document.body.classList.remove('resizing-conversation');
+      applyContentWidth(manualContentWidth, true);
     };
-    handle.addEventListener('pointermove', move);
-    handle.addEventListener('pointerup', finish);
-    handle.addEventListener('pointercancel', finish);
+    window.addEventListener('pointermove', move, { passive: true });
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+    paintDrag();
   });
 });
 window.addEventListener('resize', updateContentWidthControls, { passive: true });
@@ -916,8 +948,7 @@ function stopCompactionVisualClock() {
 
 function refreshCompactionVisualization() {
   stopCompactionVisualClock();
-  const activeOrWaiting = compactionState.active || compactionState.awaitingFreshUsage;
-  if (!activeOrWaiting || document.visibilityState === 'hidden') return;
+  if (!compactionState.active || document.visibilityState === 'hidden') return;
   const indicator = document.getElementById('compaction-indicator');
   if (indicator) renderCompactionIndicator(indicator, compactionState);
   const viz = document.getElementById('context-viz');
@@ -957,6 +988,12 @@ function applyCompactionState(value = {}, renderLifecycle = true) {
     updateUI();
   } else {
     if (renderLifecycle && wasActive) handleCompactionEnd(compactionState);
+    else if (renderLifecycle) {
+      const indicator = document.getElementById('compaction-indicator');
+      if (indicator && (compactionState.awaitingFreshUsage || compactionState.stage === 'completed')) {
+        renderCompactionIndicator(indicator, compactionState);
+      }
+    }
     if (value.contextUsage) applyContextUsage(value.contextUsage);
     if (wasActive) void refreshContextUsageAfterCompaction(compactionState.operationId);
     // The authoritative work-state event/snapshot decides whether an automatic
@@ -990,12 +1027,23 @@ function renderCompactionIndicator(el, event) {
         delay: formatElapsed(retryState.delayMs || 0),
       })
     : '';
-  const elapsed = compactionElapsed();
+  const isActive = event?.active === true;
+  const isWaiting = !isActive && event?.awaitingFreshUsage === true;
+  const elapsed = isActive ? compactionElapsed() : '';
+  const primary = isActive
+    ? t('compactWorking', { reason, retry, queued })
+    : (isWaiting ? compactionStageCopy('awaiting_usage') : compactionStageCopy(event?.stage));
+  const detail = isActive
+    ? [compactionStageCopy(event?.stage), elapsed && t('compactElapsed', { elapsed }), tokenProgress, anchors, retryCopy]
+    : [tokenProgress, anchors, queued];
+  el.classList.toggle('compaction-awaiting', isWaiting);
+  el.classList.toggle('compaction-done', !isActive && !isWaiting && !event?.error);
+  el.classList.toggle('compaction-error', !isActive && !!event?.error);
   el.innerHTML = `
-    <span class="compaction-spinner" aria-hidden="true">⟳</span>
+    <span class="${isActive ? 'compaction-spinner' : 'compaction-state-icon'}" aria-hidden="true">${isActive ? '⟳' : (event?.error ? '!' : '✓')}</span>
     <span class="compaction-copy">
-      <span class="compaction-primary">${escapeHtml(t('compactWorking', { reason, retry, queued }))}</span>
-      <span class="compaction-detail">${escapeHtml([compactionStageCopy(event?.stage), elapsed && t('compactElapsed', { elapsed }), tokenProgress, anchors, retryCopy].filter(Boolean).join(' · '))}</span>
+      <span class="compaction-primary">${escapeHtml(primary)}</span>
+      <span class="compaction-detail">${escapeHtml(detail.filter(Boolean).join(' · '))}</span>
     </span>`;
 }
 
@@ -1007,24 +1055,23 @@ function handleCompactionStart(event) {
     el.id = 'compaction-indicator';
     messagesContainer.appendChild(el);
   }
+  el.classList.remove('compaction-done', 'compaction-error', 'compaction-awaiting');
   renderCompactionIndicator(el, event);
-  el.classList.remove('compaction-done', 'compaction-error');
   messageRenderer.scrollToBottom();
 }
 
 function handleCompactionEnd(event) {
   const indicator = document.getElementById('compaction-indicator');
   if (indicator) {
-    const reasonMap = { overflow: t('compactDoneOverflow'), threshold: t('compactDoneThreshold'), manual: t('compactDoneManual') };
-    const reason = reasonMap[event?.reason] || '';
-    const retry = event?.willRetry ? t('compactRetrySoon') : '';
-    const error = event?.error || '';
-    indicator.textContent = error
-      ? t('compactionFailed', { error: humanizeError(error) })
-      : t('compactDone', { reason: reason ? ` (${reason})` : '', retry });
-    indicator.classList.add(error ? 'compaction-error' : 'compaction-done');
+    if (event?.error) {
+      indicator.textContent = t('compactionFailed', { error: humanizeError(event.error) });
+      indicator.classList.remove('compaction-done', 'compaction-awaiting');
+      indicator.classList.add('compaction-error');
+    } else {
+      renderCompactionIndicator(indicator, event);
+    }
   }
-  if (!event?.awaitingFreshUsage) stopCompactionVisualClock();
+  stopCompactionVisualClock();
   lastInputTokens = 0;
   currentContextUsage = null;
   updateTokenUsage();
@@ -3849,11 +3896,13 @@ function clearContextUsage() {
 
 function applyContextUsage(usage) {
   if (!usage || typeof usage !== 'object') return;
-  currentContextUsage = { ...usage };
-  // `tokens: null` is an explicit authoritative unknown after compaction. Do
-  // not fall back to pre-compaction provider usage. When available, Tau's
-  // backend supplies estimatedAfterCompaction until a fresh provider turn.
-  if (typeof usage.tokens === 'number') lastInputTokens = usage.tokens;
+  // A compaction estimate is useful in the completed lifecycle row, but it is
+  // not current provider usage. The compact header must show unknown until Pi
+  // reports the first authoritative post-compaction assistant usage.
+  currentContextUsage = usage.estimatedAfterCompaction
+    ? { ...usage, tokens: null, awaitingFreshUsage: true }
+    : { ...usage };
+  if (typeof currentContextUsage.tokens === 'number') lastInputTokens = currentContextUsage.tokens;
   else lastInputTokens = 0;
   if (Number(usage.contextWindow) > 0) contextWindowSize = Number(usage.contextWindow);
   updateTokenUsage();
@@ -3871,9 +3920,7 @@ function updateTokenUsage() {
   const hasTokens = typeof displayedTokens === 'number' && Number.isFinite(displayedTokens) && displayedTokens >= 0;
   if (hasTokens && contextWindowSize > 0) {
     const pct = Math.max(0, Math.round((displayedTokens / contextWindowSize) * 100));
-    tokenUsageEl.textContent = currentContextUsage?.estimatedAfterCompaction
-      ? `≈${pct === 0 ? '<1' : pct}%`
-      : (pct === 0 && displayedTokens > 0 ? '<1%' : `${pct}%`);
+    tokenUsageEl.textContent = pct === 0 && displayedTokens > 0 ? '<1%' : `${pct}%`;
     tokenUsageEl.classList.add('visible');
     tokenUsageEl.classList.remove('warning', 'critical');
     if (pct >= 80) {
@@ -3881,29 +3928,23 @@ function updateTokenUsage() {
     } else if (pct >= 60) {
       tokenUsageEl.classList.add('warning');
     }
-    const sourceLabel = currentContextUsage?.estimatedAfterCompaction
-      ? t('ctxPostCompactEstimate')
-      : contextSourceCopy({ contextSource: contextWindowSource }).detail;
+    const sourceLabel = contextSourceCopy({ contextSource: contextWindowSource }).detail;
     tokenUsageEl.title = t('ctxTitle', {
       used: `${(displayedTokens / 1000).toFixed(1)}K`,
       total: formatContextSize(contextWindowSize),
       source: sourceLabel,
     });
-    if (pct >= 80 && !compactionState.active && !currentContextUsage?.estimatedAfterCompaction) {
+    if (pct >= 80 && !compactionState.active) {
       showCompactButton();
     } else {
       hideCompactButton();
     }
   } else if (hasTokens) {
     // No context window info yet, just show raw tokens.
-    tokenUsageEl.textContent = currentContextUsage?.estimatedAfterCompaction
-      ? `≈${(displayedTokens / 1000).toFixed(1)}k`
-      : `${(displayedTokens / 1000).toFixed(1)}k`;
+    tokenUsageEl.textContent = `${(displayedTokens / 1000).toFixed(1)}k`;
     tokenUsageEl.classList.add('visible');
     tokenUsageEl.classList.remove('warning', 'critical');
-    tokenUsageEl.title = currentContextUsage?.estimatedAfterCompaction
-      ? t('ctxPostCompactEstimate')
-      : t('ctxUsageCurrent');
+    tokenUsageEl.title = t('ctxUsageCurrent');
     hideCompactButton();
   } else {
     tokenUsageEl.textContent = compactionState.active ? '…' : '—';
@@ -4623,7 +4664,6 @@ function updateContextViz() {
   const total = Number(authoritative?.contextWindow) || contextWindowSize;
   const authoritativeTokens = typeof authoritative?.tokens === 'number' ? authoritative.tokens : null;
   const usageExplicitlyUnknown = !!authoritative && Object.hasOwn(authoritative, 'tokens') && authoritative.tokens === null;
-  const estimateLabel = authoritative?.estimatedAfterCompaction ? t('ctxPostCompactEstimateShort') : '';
   if (!total) {
     contextBar.innerHTML = '';
     contextLegend.innerHTML = `<div class="context-legend-item"><span>${t('ctxUsageUnknown')}</span></div>`;
@@ -4685,9 +4725,8 @@ function updateContextViz() {
 
   // Footer
   const pct = Math.round((totalUsed / total) * 100);
-  const displayedUsed = estimateLabel ? `≈${formatTokens(totalUsed)}` : formatTokens(totalUsed);
-  contextVizUsed.textContent = `${t('ctxUsedPercent', { pct })}${estimateLabel ? ` · ${estimateLabel}` : ''}`;
-  contextVizTotal.textContent = `${displayedUsed} / ${formatTokens(total)}`;
+  contextVizUsed.textContent = t('ctxUsedPercent', { pct });
+  contextVizTotal.textContent = `${formatTokens(totalUsed)} / ${formatTokens(total)}`;
 }
 
 contextCompactNow?.addEventListener('click', async (event) => {
