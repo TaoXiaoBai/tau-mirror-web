@@ -66,7 +66,9 @@ let workPhase = 'idle';
 let workStartedAt = 0;
 let workElapsedTimer = null;
 let activeToolName = '';
-let compactionState = { active: false, operationId: 0, reason: 'manual', willRetry: false, queuedPrompts: 0, error: '' };
+let compactionState = { active: false, operationId: 0, reason: 'manual', stage: 'completed', willRetry: false, queuedPrompts: 0, error: '' };
+let compactionVisualTimer = null;
+let contextRefreshSequence = 0;
 let clientMessageSequence = 0;
 
 const sessionCostEl = document.getElementById('session-cost');
@@ -77,6 +79,13 @@ const messagesContainer = document.getElementById('messages');
 const mainContainer = messagesContainer?.closest('.main');
 const inputAreaEl = document.querySelector('.input-area');
 const toastRegion = document.getElementById('toast-region');
+const contentWidthRange = document.getElementById('content-width-range');
+const contentWidthValue = document.getElementById('content-width-value');
+const contentWidthAuto = document.getElementById('content-width-auto');
+const conversationResizeHandles = [
+  document.getElementById('conversation-resize-left'),
+  document.getElementById('conversation-resize-right'),
+].filter(Boolean);
 applyDomTranslations();
 const langSelect = document.getElementById('lang-select');
 function refreshLangSelectLabels() {
@@ -118,6 +127,77 @@ const historyResumeBar = document.getElementById('history-resume-bar');
 const historyResumeBtn = document.getElementById('history-resume-btn');
 const historyDeleteBtn = document.getElementById('history-delete-btn');
 
+// Unified responsive + manual conversation width. The saved value is a target
+// width; CSS clamps it to the currently available viewport, so a desktop
+// preference remains safe when the same browser window becomes narrow.
+const CONTENT_WIDTH_KEY = 'tau-content-width';
+const CONTENT_WIDTH_MIN = 640;
+const CONTENT_WIDTH_MAX = 2000;
+let manualContentWidth = Number.parseInt(localStorage.getItem(CONTENT_WIDTH_KEY) || '', 10);
+if (!Number.isFinite(manualContentWidth)) manualContentWidth = null;
+
+function maxAvailableContentWidth() {
+  if (!mainContainer) return CONTENT_WIDTH_MAX;
+  const style = getComputedStyle(document.documentElement);
+  const gutter = Number.parseFloat(style.getPropertyValue('--tau-page-gutter')) || 16;
+  return Math.max(320, Math.floor(mainContainer.clientWidth - gutter * 2));
+}
+
+function updateContentWidthControls() {
+  const max = Math.max(CONTENT_WIDTH_MIN, Math.min(CONTENT_WIDTH_MAX, maxAvailableContentWidth()));
+  if (contentWidthRange) {
+    contentWidthRange.max = String(max);
+    contentWidthRange.disabled = window.matchMedia('(max-width: 768px)').matches;
+    contentWidthRange.value = String(Math.min(max, manualContentWidth || Math.min(1180, max)));
+  }
+  if (contentWidthValue) contentWidthValue.textContent = manualContentWidth ? `${Math.min(max, manualContentWidth)} px` : t('contentWidthAuto');
+  contentWidthAuto?.classList.toggle('active', manualContentWidth === null);
+  document.body.classList.toggle('content-width-manual', manualContentWidth !== null);
+  document.documentElement.classList.toggle('content-width-manual', manualContentWidth !== null);
+}
+
+function applyContentWidth(width, persist = true) {
+  if (width === null || !Number.isFinite(Number(width))) {
+    manualContentWidth = null;
+    document.documentElement.style.removeProperty('--tau-content-width-manual');
+    if (persist) localStorage.removeItem(CONTENT_WIDTH_KEY);
+  } else {
+    manualContentWidth = Math.round(Math.max(CONTENT_WIDTH_MIN, Math.min(CONTENT_WIDTH_MAX, Number(width))));
+    document.documentElement.style.setProperty('--tau-content-width-manual', `${manualContentWidth}px`);
+    if (persist) localStorage.setItem(CONTENT_WIDTH_KEY, String(manualContentWidth));
+  }
+  updateContentWidthControls();
+  scheduleObstructionLayoutUpdate();
+}
+
+requestAnimationFrame(() => applyContentWidth(manualContentWidth, false));
+contentWidthRange?.addEventListener('input', () => applyContentWidth(Number(contentWidthRange.value)));
+contentWidthAuto?.addEventListener('click', () => applyContentWidth(null));
+conversationResizeHandles.forEach((handle) => {
+  handle.addEventListener('dblclick', () => applyContentWidth(null));
+  handle.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 || window.matchMedia('(max-width: 1024px)').matches) return;
+    event.preventDefault();
+    handle.setPointerCapture?.(event.pointerId);
+    document.body.classList.add('resizing-conversation');
+    const move = (moveEvent) => {
+      const rect = mainContainer.getBoundingClientRect();
+      const center = rect.left + rect.width / 2;
+      applyContentWidth(Math.abs(moveEvent.clientX - center) * 2);
+    };
+    const finish = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', finish);
+      handle.removeEventListener('pointercancel', finish);
+      document.body.classList.remove('resizing-conversation');
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', finish);
+    handle.addEventListener('pointercancel', finish);
+  });
+});
+window.addEventListener('resize', updateContentWidthControls, { passive: true });
+
 // State tracking
 let currentStreamingElement = null;
 let currentStreamingText = '';
@@ -146,6 +226,8 @@ let connectionState = 'connecting';
 
 let obstructionLayoutFrame = null;
 let obstructionFollowPending = false;
+let obstructionFollowFrame = null;
+let lastObstructionGeometry = '';
 
 function messagesBottomDistance() {
   if (!messagesContainer) return 0;
@@ -171,25 +253,32 @@ function updateInputDockHeight() {
     : Math.min(Math.ceil(toastRegion.getBoundingClientRect().height), Math.floor(window.innerHeight * 0.34));
   const overlayHeight = Math.max(dialogHeight, toastHeight);
   const root = document.documentElement;
-  // These consumers do not share one ancestor (toasts live under <body>), so
-  // publish the measured geometry at the root rather than only on .main.
-  root.style.setProperty('--input-dock-height', `${Math.max(0, inputHeight)}px`);
-  root.style.setProperty('--dialog-tray-height', `${Math.max(0, dialogHeight)}px`);
-  root.style.setProperty('--toast-stack-height', `${Math.max(0, toastHeight)}px`);
-  root.style.setProperty('--overlay-stack-height', `${Math.max(0, overlayHeight)}px`);
+  // Avoid invalidating style for the entire app when ResizeObserver reports
+  // the same rounded geometry (common while text and icons settle).
+  const geometry = `${inputHeight}|${dialogHeight}|${toastHeight}|${overlayHeight}`;
+  if (geometry !== lastObstructionGeometry) {
+    lastObstructionGeometry = geometry;
+    root.style.setProperty('--input-dock-height', `${Math.max(0, inputHeight)}px`);
+    root.style.setProperty('--dialog-tray-height', `${Math.max(0, dialogHeight)}px`);
+    root.style.setProperty('--toast-stack-height', `${Math.max(0, toastHeight)}px`);
+    root.style.setProperty('--overlay-stack-height', `${Math.max(0, overlayHeight)}px`);
+  }
 
   if (shouldFollow) obstructionFollowPending = true;
-  requestAnimationFrame(() => {
-    if (obstructionFollowPending && messageRenderer.isNearBottom) {
-      obstructionFollowPending = false;
-      const previous = messagesContainer.style.scrollBehavior;
-      messagesContainer.style.scrollBehavior = 'auto';
-      messagesContainer.scrollTop = messagesContainer.scrollHeight;
-      messagesContainer.style.scrollBehavior = previous;
-      previousMessagesScrollTop = messagesContainer.scrollTop;
-    }
-    updateScrollBottomButton(messagesBottomDistance() < 12);
-  });
+  if (obstructionFollowFrame === null) {
+    obstructionFollowFrame = requestAnimationFrame(() => {
+      obstructionFollowFrame = null;
+      if (obstructionFollowPending && messageRenderer.isNearBottom) {
+        obstructionFollowPending = false;
+        const previous = messagesContainer.style.scrollBehavior;
+        messagesContainer.style.scrollBehavior = 'auto';
+        messagesContainer.scrollTop = messagesContainer.scrollHeight;
+        messagesContainer.style.scrollBehavior = previous;
+        previousMessagesScrollTop = messagesContainer.scrollTop;
+      }
+      updateScrollBottomButton(messagesBottomDistance() < 12);
+    });
+  }
 }
 
 function scheduleObstructionLayoutUpdate() {
@@ -400,11 +489,23 @@ function scheduleResumeCheck(reason, delay = 80) {
 
 document.addEventListener('visibilitychange', () => {
   hasFocus = document.visibilityState === 'visible' && document.hasFocus();
+  document.documentElement.classList.toggle('page-hidden', document.visibilityState === 'hidden');
   if (hasFocus) unreadCount = 0;
   refreshAutomaticTheme();
   refreshThemeGridSelection();
   updateTabTitle();
-  if (document.visibilityState === 'visible') scheduleResumeCheck('visible');
+  if (document.visibilityState === 'visible') {
+    scheduleResumeCheck('visible');
+    scheduleWakeClockCheck();
+    scheduleInstancePoll(250);
+    refreshElapsedClock();
+    refreshCompactionVisualization();
+  } else {
+    stopWakeClockCheck();
+    stopInstancePoll();
+    stopElapsedClock();
+    stopCompactionVisualClock();
+  }
 });
 window.addEventListener('pageshow', (event) => {
   if (event.persisted || Date.now() - _lastWakeCheck > WAKE_GAP_MS) {
@@ -412,12 +513,24 @@ window.addEventListener('pageshow', (event) => {
   }
 });
 window.addEventListener('online', () => scheduleResumeCheck('online', 0));
-setInterval(() => {
-  const now = Date.now();
-  const gap = now - _lastWakeCheck;
-  _lastWakeCheck = now;
-  if (gap > WAKE_GAP_MS) scheduleResumeCheck('clock-jump', 0);
-}, 4000);
+let wakeClockTimer = null;
+function stopWakeClockCheck() {
+  if (wakeClockTimer) clearTimeout(wakeClockTimer);
+  wakeClockTimer = null;
+}
+function scheduleWakeClockCheck() {
+  stopWakeClockCheck();
+  if (document.visibilityState === 'hidden') return;
+  wakeClockTimer = setTimeout(() => {
+    wakeClockTimer = null;
+    const now = Date.now();
+    const gap = now - _lastWakeCheck;
+    _lastWakeCheck = now;
+    if (gap > WAKE_GAP_MS) scheduleResumeCheck('clock-jump', 0);
+    scheduleWakeClockCheck();
+  }, 4000);
+}
+scheduleWakeClockCheck();
 
 // ═══════════════════════════════════════
 // Scroll-to-bottom button + new message indicator
@@ -639,6 +752,10 @@ wsClient.addEventListener('compactionState', (event) => {
   applyCompactionState(event.detail);
 });
 
+wsClient.addEventListener('contextUsage', (event) => {
+  applyContextUsage(event.detail);
+});
+
 wsClient.addEventListener('autoCompactionSetting', (event) => {
   toggleAutoCompact?.classList.toggle('on', event.detail?.enabled !== false);
 });
@@ -657,6 +774,7 @@ wsClient.addEventListener('queuedPromptState', (event) => {
 wsClient.addEventListener('pong', (event) => {
   const data = event.detail || {};
   if (data.compactionState) applyCompactionState(data.compactionState, false);
+  if (data.contextUsage) applyContextUsage(data.contextUsage);
   if (typeof data.isStreaming === 'boolean' || data.workState) {
     applyAuthoritativeWorkState(data);
   }
@@ -708,6 +826,7 @@ function handleRPCEvent(event) {
       break;
     case 'message_end':
       handleMessageEnd(event.message);
+      if (event.contextUsage) applyContextUsage(event.contextUsage);
       break;
     case 'model_select':
       handleModelSelect(event);
@@ -717,6 +836,9 @@ function handleRPCEvent(event) {
         currentThinkingLevel = event.level;
         updateThinkingBtn();
       }
+      if (event.contextUsage) applyContextUsage(event.contextUsage);
+      break;
+    case 'turn_end':
       if (event.contextUsage) applyContextUsage(event.contextUsage);
       break;
     case 'tool_execution_start':
@@ -760,20 +882,78 @@ function handleRPCEvent(event) {
   }
 }
 
+function normalizeCompactionStage(value = {}) {
+  const allowed = new Set(['starting', 'summarizing', 'finalizing', 'awaiting_usage', 'completed', 'failed', 'cancelled']);
+  if (allowed.has(value.stage)) return value.stage;
+  if (value.active) return 'summarizing';
+  if (value.error) return value.aborted ? 'cancelled' : 'failed';
+  if (value.awaitingFreshUsage) return 'awaiting_usage';
+  return 'completed';
+}
+
+function compactionStageCopy(stage = compactionState.stage) {
+  const keys = {
+    starting: 'compactStageStarting',
+    summarizing: 'compactStageSummarizing',
+    finalizing: 'compactStageFinalizing',
+    awaiting_usage: 'compactStageAwaitingUsage',
+    completed: 'compactStageCompleted',
+    failed: 'compactStageFailed',
+    cancelled: 'compactStageCancelled',
+  };
+  return t(keys[stage] || keys.summarizing);
+}
+
+function compactionElapsed() {
+  const startedAt = Number(compactionState.startedAt) || 0;
+  return startedAt > 0 ? formatElapsed(Date.now() - startedAt) : '';
+}
+
+function stopCompactionVisualClock() {
+  if (compactionVisualTimer) clearTimeout(compactionVisualTimer);
+  compactionVisualTimer = null;
+}
+
+function refreshCompactionVisualization() {
+  stopCompactionVisualClock();
+  const activeOrWaiting = compactionState.active || compactionState.awaitingFreshUsage;
+  if (!activeOrWaiting || document.visibilityState === 'hidden') return;
+  const indicator = document.getElementById('compaction-indicator');
+  if (indicator) renderCompactionIndicator(indicator, compactionState);
+  const viz = document.getElementById('context-viz');
+  if (viz && !viz.classList.contains('hidden')) updateContextViz();
+  compactionVisualTimer = setTimeout(refreshCompactionVisualization, 1000 - (Date.now() % 1000) + 12);
+}
+
 function applyCompactionState(value = {}, renderLifecycle = true) {
+  const incomingOperationId = Math.max(0, Number(value.operationId) || 0);
+  const currentOperationId = Math.max(0, Number(compactionState.operationId) || 0);
+  // WebSocket frames are ordered, but a delayed HTTP state response can arrive
+  // after a newer compaction has started. Never let an older operation roll the
+  // lifecycle or context display backwards.
+  if (incomingOperationId && currentOperationId && incomingOperationId < currentOperationId) return;
+
   const wasActive = compactionState.active;
+  const operationChanged = incomingOperationId > currentOperationId;
   compactionState = {
     ...compactionState,
     ...value,
+    operationId: incomingOperationId || currentOperationId,
     active: value.active === true,
+    stage: normalizeCompactionStage(value),
     queuedPrompts: Math.max(0, Number(value.queuedPrompts) || 0),
     error: String(value.error || ''),
   };
   if (compactionState.active) hideCompactButton();
   if (compactionState.active) {
-    if (renderLifecycle && !wasActive) handleCompactionStart(compactionState);
+    // Also repaint an existing lifecycle row: queue length and retry state can
+    // change several times during one compaction operation.
+    if (renderLifecycle && (!wasActive || operationChanged || document.getElementById('compaction-indicator'))) {
+      handleCompactionStart(compactionState);
+    }
     state.setStreaming(true);
     setWorkPhase('compacting', { startedAt: compactionState.startedAt });
+    refreshCompactionVisualization();
     updateUI();
   } else {
     if (renderLifecycle && wasActive) handleCompactionEnd(compactionState);
@@ -781,8 +961,42 @@ function applyCompactionState(value = {}, renderLifecycle = true) {
     if (wasActive) void refreshContextUsageAfterCompaction(compactionState.operationId);
     // The authoritative work-state event/snapshot decides whether an automatic
     // retry or a queued prompt keeps Pi busy after compaction.
+    if (compactionState.awaitingFreshUsage) refreshCompactionVisualization();
+    else stopCompactionVisualClock();
   }
-  if (!contextViz?.classList.contains('hidden')) updateContextViz();
+  updateTokenUsage();
+}
+
+function renderCompactionIndicator(el, event) {
+  const reasonMap = { overflow: t('compactOverflow'), threshold: t('compactThreshold'), manual: t('compactManual') };
+  const reason = reasonMap[event?.reason] || t('compactAuto');
+  const retry = event?.willRetry ? t('compactRetry') : '';
+  const queued = event?.queuedPrompts ? t('compactionQueuedCount', { n: event.queuedPrompts }) : '';
+  const before = Number(event?.tokensBefore);
+  const estimate = Number(event?.estimatedTokensAfter);
+  const tokenProgress = Number.isFinite(before) && before >= 0
+    ? (Number.isFinite(estimate) && estimate >= 0
+        ? t('compactTokenChange', { before: formatTokens(before), after: formatTokens(estimate) })
+        : t('compactTokenBefore', { before: formatTokens(before) }))
+    : '';
+  const anchors = Number(event?.continuityAnchors) > 0
+    ? t('compactContinuityAnchors', { n: Number(event.continuityAnchors) })
+    : '';
+  const retryState = event?.retry;
+  const retryCopy = retryState?.state === 'waiting'
+    ? t('compactRetryWaiting', {
+        attempt: retryState.attempt || 1,
+        max: retryState.maxAttempts || '?',
+        delay: formatElapsed(retryState.delayMs || 0),
+      })
+    : '';
+  const elapsed = compactionElapsed();
+  el.innerHTML = `
+    <span class="compaction-spinner" aria-hidden="true">⟳</span>
+    <span class="compaction-copy">
+      <span class="compaction-primary">${escapeHtml(t('compactWorking', { reason, retry, queued }))}</span>
+      <span class="compaction-detail">${escapeHtml([compactionStageCopy(event?.stage), elapsed && t('compactElapsed', { elapsed }), tokenProgress, anchors, retryCopy].filter(Boolean).join(' · '))}</span>
+    </span>`;
 }
 
 function handleCompactionStart(event) {
@@ -793,11 +1007,7 @@ function handleCompactionStart(event) {
     el.id = 'compaction-indicator';
     messagesContainer.appendChild(el);
   }
-  const reasonMap = { overflow: t('compactOverflow'), threshold: t('compactThreshold'), manual: t('compactManual') };
-  const reason = reasonMap[event?.reason] || t('compactAuto');
-  const retry = event?.willRetry ? t('compactRetry') : '';
-  const queued = event?.queuedPrompts ? t('compactionQueuedCount', { n: event.queuedPrompts }) : '';
-  el.innerHTML = `<span class="compaction-spinner">⟳</span> ${escapeHtml(t('compactionWorking', { reason, retry, queued }))}`;
+  renderCompactionIndicator(el, event);
   el.classList.remove('compaction-done', 'compaction-error');
   messageRenderer.scrollToBottom();
 }
@@ -814,6 +1024,7 @@ function handleCompactionEnd(event) {
       : t('compactDone', { reason: reason ? ` (${reason})` : '', retry });
     indicator.classList.add(error ? 'compaction-error' : 'compaction-done');
   }
+  if (!event?.awaitingFreshUsage) stopCompactionVisualClock();
   lastInputTokens = 0;
   currentContextUsage = null;
   updateTokenUsage();
@@ -951,9 +1162,17 @@ function handleMessageStart(message) {
 }
 
 function getMessageText(message) {
+  if (!message) return '';
   if (typeof message.content === 'string') return message.content;
   if (Array.isArray(message.content)) {
-    return message.content.filter(b => b.type === 'text').map(b => b.text).join('\n');
+    // Preserve every textual answer block in order. Thinking is rendered by
+    // the dedicated thinking UI, while text blocks (including empty/late
+    // blocks around tool calls) must never be silently replaced by a truthy
+    // single-block shortcut.
+    return message.content
+      .filter(block => block && block.type === 'text' && typeof block.text === 'string')
+      .map(block => block.text)
+      .join('');
   }
   return '';
 }
@@ -1595,12 +1814,19 @@ async function refreshContextUsageAfterCompaction(expectedOperationId) {
   // The completion frame normally carries estimatedTokensAfter. Pull state
   // again after Pi has released the compaction lock so delayed/missed frames
   // cannot leave the browser on the pre-compaction value.
-  await new Promise(resolve => setTimeout(resolve, 60));
+  const requestSequence = ++contextRefreshSequence;
+  const expectedSessionFile = mirrorActiveSessionFile;
+  await new Promise(resolve => setTimeout(resolve, 120));
   const result = await rpcCommand({ type: 'get_state' });
-  if (!result?.success || (expectedOperationId && compactionState.active && compactionState.operationId !== expectedOperationId)) return;
-  if (result.data?.compactionState) applyCompactionState(result.data.compactionState, false);
-  if (result.data?.contextUsage) applyContextUsage(result.data.contextUsage);
-  updateContextViz();
+  if (!result?.success || requestSequence !== contextRefreshSequence) return;
+  if (expectedSessionFile !== mirrorActiveSessionFile) return;
+  if (expectedOperationId && Number(compactionState.operationId) !== Number(expectedOperationId)) return;
+  const data = result.data || {};
+  if (data.sessionFile && expectedSessionFile && data.sessionFile !== expectedSessionFile) return;
+  if (data.compactionState) applyCompactionState(data.compactionState, false);
+  if (data.contextUsage) applyContextUsage(data.contextUsage);
+  else if (data.sessionFile) clearContextUsage();
+  updateTokenUsage();
 }
 
 async function rpcExportHtml() {
@@ -1803,9 +2029,7 @@ function applyContextWindow(model) {
 
 function resetConversationMetrics() {
   sessionTotalCost = 0;
-  lastInputTokens = 0;
-  lastUsage = null;
-  currentContextUsage = null;
+  clearContextUsage();
   contextWindowSize = 0;
   contextWindowSource = 'unknown';
   updateCostDisplay();
@@ -3082,7 +3306,7 @@ function handleMirrorSync(data) {
   }
 
   if (data.contextUsage) applyContextUsage(data.contextUsage);
-  else if (sessionChanged) updateTokenUsage();
+  else if (sessionChanged) clearContextUsage();
   if (data.compactionState) applyCompactionState(data.compactionState);
 
   if (data.tokenSaverEnabled !== undefined) {
@@ -3178,7 +3402,7 @@ wsClient.addEventListener('mirrorHelloOk', (e) => {
     updateThinkingBtn();
   }
   if (data.contextUsage) applyContextUsage(data.contextUsage);
-  else if (sessionChanged) updateTokenUsage();
+  else if (sessionChanged) clearContextUsage();
   if (data.compactionState) applyCompactionState(data.compactionState);
   if (data.autoCompactionEnabled !== undefined) {
     toggleAutoCompact?.classList.toggle('on', !!data.autoCompactionEnabled);
@@ -3243,10 +3467,24 @@ async function pollInstances() {
   }
 }
 
-// Poll every 12 seconds. Visibility checks and the WebSocket heartbeat already
-// handle wake/reconnect, so a 5-second DOM/status poll was unnecessary load.
-setInterval(pollInstances, 12000);
-pollInstances();
+// Poll only while visible. A recursive timeout avoids accumulating interval
+// callbacks across sleep/wake and guarantees the next poll starts after the
+// previous request has settled.
+let instancePollTimer = null;
+function stopInstancePoll() {
+  if (instancePollTimer) clearTimeout(instancePollTimer);
+  instancePollTimer = null;
+}
+function scheduleInstancePoll(delay = 12000) {
+  stopInstancePoll();
+  if (document.visibilityState === 'hidden') return;
+  instancePollTimer = setTimeout(async () => {
+    instancePollTimer = null;
+    await pollInstances();
+    scheduleInstancePoll(12000);
+  }, delay);
+}
+pollInstances().finally(() => scheduleInstancePoll(12000));
 
 // Enable/disable input based on whether we're viewing the live session
 function updateMirrorInputState() {
@@ -3352,7 +3590,7 @@ function renderSessionHistory(entries, options = {}) {
     if (msg.role === 'user') {
       const content = typeof msg.content === 'string'
         ? msg.content
-        : (msg.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
+        : (msg.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
       const images = Array.isArray(msg.content)
         ? msg.content.filter((b) => b.type === 'image').map((b) => ({
             data: b.source?.data || b.data || '',
@@ -3372,7 +3610,7 @@ function renderSessionHistory(entries, options = {}) {
       const thinkingBlocks = content.filter((b) => b.type === 'thinking');
       const toolCalls = content.filter((b) => b.type === 'toolCall');
       const contentBlocks = content.filter((b) => b.type === 'text' || b.type === 'thinking');
-      const text = textBlocks.map((b) => b.text).join('\n');
+      const text = textBlocks.map((b) => b.text).join('');
 
       if (msg.stopReason === 'error' && msg.errorMessage) {
         assistantCount++;
@@ -3516,17 +3754,34 @@ function workStatusCopy(phase) {
   return '';
 }
 
+function stopElapsedClock() {
+  if (workElapsedTimer) clearTimeout(workElapsedTimer);
+  workElapsedTimer = null;
+}
+
+function refreshElapsedClock() {
+  if (!workStartedAt || !statusElapsed || document.visibilityState === 'hidden') return;
+  const next = formatElapsed(Date.now() - workStartedAt);
+  if (statusElapsed.textContent !== next) statusElapsed.textContent = next;
+  stopElapsedClock();
+  // Align updates to second boundaries so the clock feels steady and causes
+  // one DOM write per visible second, not one per state reconciliation.
+  workElapsedTimer = setTimeout(refreshElapsedClock, 1000 - (Date.now() % 1000) + 12);
+}
+
 function setWorkPhase(phase, options = {}) {
   const valid = new Set(['idle', 'starting', 'thinking', 'writing', 'tool', 'compacting']);
-  workPhase = valid.has(phase) ? phase : (state.isStreaming ? 'starting' : 'idle');
-  const inputArea = document.querySelector('.input-area');
+  const nextPhase = valid.has(phase) ? phase : (state.isStreaming ? 'starting' : 'idle');
+  const authoritativeStart = Number(options.startedAt);
+  const sameStart = !(authoritativeStart > 0) || authoritativeStart === workStartedAt;
+  if (nextPhase === workPhase && sameStart && (nextPhase !== 'tool' || statusText?.dataset.toolName === activeToolName)) return;
+  workPhase = nextPhase;
+  if (statusText) statusText.dataset.toolName = workPhase === 'tool' ? activeToolName : '';
+  const inputArea = inputAreaEl;
   if (workPhase === 'idle') {
     workStartedAt = 0;
     activeToolName = '';
-    if (workElapsedTimer) {
-      clearInterval(workElapsedTimer);
-      workElapsedTimer = null;
-    }
+    stopElapsedClock();
     statusEl?.classList.remove('working', 'thinking', 'writing', 'tool', 'starting', 'compacting');
     inputArea?.classList.remove('working');
     statusElapsed?.classList.add('hidden');
@@ -3534,22 +3789,13 @@ function setWorkPhase(phase, options = {}) {
     refreshStatusPresentation();
     return;
   }
-  const authoritativeStart = Number(options.startedAt);
   if (authoritativeStart > 0) workStartedAt = authoritativeStart;
   else if (!workStartedAt) workStartedAt = Date.now();
   statusEl?.classList.remove('thinking', 'writing', 'tool', 'starting', 'compacting');
   statusEl?.classList.add('working', workPhase);
   inputArea?.classList.add('working');
-  if (statusElapsed) {
-    statusElapsed.classList.remove('hidden');
-    statusElapsed.textContent = formatElapsed(Date.now() - workStartedAt);
-  }
-  if (!workElapsedTimer) {
-    workElapsedTimer = setInterval(() => {
-      if (!workStartedAt || !statusElapsed) return;
-      statusElapsed.textContent = formatElapsed(Date.now() - workStartedAt);
-    }, 1000);
-  }
+  if (statusElapsed) statusElapsed.classList.remove('hidden');
+  if (!workElapsedTimer) refreshElapsedClock();
   refreshStatusPresentation();
 }
 
@@ -3570,22 +3816,17 @@ function applyAuthoritativeWorkState(data = {}, shouldUpdateUI = true) {
 
 function refreshStatusPresentation() {
   const working = state.isStreaming || workPhase !== 'idle';
-  if (working) {
-    statusIndicator.classList.add('streaming');
-    statusIndicator.classList.remove('connected', 'disconnected');
-    statusText.textContent = workStatusCopy(workPhase) || t('piWorking');
-    statusText.title = t('escStop');
-  } else {
-    statusIndicator.classList.remove('streaming');
-    statusIndicator.classList.toggle('connected', connectionState === 'connected');
-    statusIndicator.classList.toggle('disconnected', connectionState === 'disconnected');
-    statusText.textContent = connectionState === 'connected'
-      ? (tailscaleUrl ? `${t('connected')} · TS` : t('connected'))
-      : t('disconnected');
-    statusText.title = connectionState === 'connected'
-      ? (tailscaleUrl || t('connectedPi'))
-      : t('waitingReconnect');
-  }
+  const nextText = working
+    ? (workStatusCopy(workPhase) || t('piWorking'))
+    : (connectionState === 'connected' ? (tailscaleUrl ? `${t('connected')} · TS` : t('connected')) : t('disconnected'));
+  const nextTitle = working
+    ? t('escStop')
+    : (connectionState === 'connected' ? (tailscaleUrl || t('connectedPi')) : t('waitingReconnect'));
+  statusIndicator.classList.toggle('streaming', working);
+  statusIndicator.classList.toggle('connected', !working && connectionState === 'connected');
+  statusIndicator.classList.toggle('disconnected', !working && connectionState === 'disconnected');
+  if (statusText.textContent !== nextText) statusText.textContent = nextText;
+  if (statusText.title !== nextTitle) statusText.title = nextTitle;
   updateTabTitle();
 }
 
@@ -3596,6 +3837,14 @@ function updateCostDisplay() {
   } else {
     sessionCostEl.classList.remove('visible');
   }
+}
+
+function clearContextUsage() {
+  contextRefreshSequence++;
+  currentContextUsage = null;
+  lastInputTokens = 0;
+  lastUsage = null;
+  updateTokenUsage();
 }
 
 function applyContextUsage(usage) {
@@ -3612,16 +3861,19 @@ function applyContextUsage(usage) {
 
 function getDisplayedContextTokens() {
   if (currentContextUsage && Object.hasOwn(currentContextUsage, 'tokens')) {
-    return typeof currentContextUsage.tokens === 'number' ? currentContextUsage.tokens : 0;
+    return typeof currentContextUsage.tokens === 'number' ? currentContextUsage.tokens : null;
   }
-  return lastInputTokens;
+  return lastInputTokens > 0 ? lastInputTokens : null;
 }
 
 function updateTokenUsage() {
   const displayedTokens = getDisplayedContextTokens();
-  if (displayedTokens > 0 && contextWindowSize > 0) {
-    const pct = Math.round((displayedTokens / contextWindowSize) * 100);
-    tokenUsageEl.textContent = pct === 0 ? '<1%' : `${pct}%`;
+  const hasTokens = typeof displayedTokens === 'number' && Number.isFinite(displayedTokens) && displayedTokens >= 0;
+  if (hasTokens && contextWindowSize > 0) {
+    const pct = Math.max(0, Math.round((displayedTokens / contextWindowSize) * 100));
+    tokenUsageEl.textContent = currentContextUsage?.estimatedAfterCompaction
+      ? `≈${pct === 0 ? '<1' : pct}%`
+      : (pct === 0 && displayedTokens > 0 ? '<1%' : `${pct}%`);
     tokenUsageEl.classList.add('visible');
     tokenUsageEl.classList.remove('warning', 'critical');
     if (pct >= 80) {
@@ -3637,23 +3889,32 @@ function updateTokenUsage() {
       total: formatContextSize(contextWindowSize),
       source: sourceLabel,
     });
-    if (pct >= 80 && !compactionState.active) {
+    if (pct >= 80 && !compactionState.active && !currentContextUsage?.estimatedAfterCompaction) {
       showCompactButton();
     } else {
       hideCompactButton();
     }
-  } else if (displayedTokens > 0) {
-    // No context window info yet, just show raw tokens
-    tokenUsageEl.textContent = `${(displayedTokens / 1000).toFixed(1)}k`;
+  } else if (hasTokens) {
+    // No context window info yet, just show raw tokens.
+    tokenUsageEl.textContent = currentContextUsage?.estimatedAfterCompaction
+      ? `≈${(displayedTokens / 1000).toFixed(1)}k`
+      : `${(displayedTokens / 1000).toFixed(1)}k`;
     tokenUsageEl.classList.add('visible');
     tokenUsageEl.classList.remove('warning', 'critical');
+    tokenUsageEl.title = currentContextUsage?.estimatedAfterCompaction
+      ? t('ctxPostCompactEstimate')
+      : t('ctxUsageCurrent');
     hideCompactButton();
   } else {
-    tokenUsageEl.textContent = '—';
+    tokenUsageEl.textContent = compactionState.active ? '…' : '—';
     tokenUsageEl.classList.add('visible');
     tokenUsageEl.classList.remove('warning', 'critical');
-    tokenUsageEl.title = t('ctxUnknown');
+    tokenUsageEl.title = compactionState.active ? t('workCompacting') : t('ctxUsageUnknown');
     hideCompactButton();
+  }
+  if (typeof updateContextViz === 'function') {
+    const viz = document.getElementById('context-viz');
+    if (viz && !viz.classList.contains('hidden')) updateContextViz();
   }
 }
 
@@ -3671,7 +3932,7 @@ function showCompactButton() {
     btn.disabled = true;
     btn.classList.add('is-working');
     btn.textContent = t('compactWorkingShort');
-    const result = await rpcCommand({ type: 'compact' }, t('compactWorking'));
+    const result = await rpcCommand({ type: 'compact' }, t('compactWorkingShort'));
     if (result?.success) hideCompactButton();
     else {
       btn.disabled = false;
@@ -4343,9 +4604,16 @@ function formatTokens(n) {
 
 function updateContextViz() {
   if (contextVizState) {
-    contextVizState.textContent = compactionState.active
-      ? t('contextCompactingQueue', { n: compactionState.queuedPrompts })
-      : t('contextReady');
+    if (compactionState.active || compactionState.awaitingFreshUsage) {
+      const details = [
+        compactionStageCopy(),
+        compactionElapsed() && t('compactElapsed', { elapsed: compactionElapsed() }),
+        compactionState.queuedPrompts ? t('compactionQueuedCount', { n: compactionState.queuedPrompts }).replace(/^\s*·\s*/, '') : '',
+      ].filter(Boolean);
+      contextVizState.textContent = details.join(' · ');
+    } else {
+      contextVizState.textContent = t('contextReady');
+    }
   }
   if (contextCompactNow) {
     contextCompactNow.disabled = compactionState.active || state.isStreaming;
@@ -4354,11 +4622,12 @@ function updateContextViz() {
   const authoritative = currentContextUsage;
   const total = Number(authoritative?.contextWindow) || contextWindowSize;
   const authoritativeTokens = typeof authoritative?.tokens === 'number' ? authoritative.tokens : null;
+  const usageExplicitlyUnknown = !!authoritative && Object.hasOwn(authoritative, 'tokens') && authoritative.tokens === null;
   const estimateLabel = authoritative?.estimatedAfterCompaction ? t('ctxPostCompactEstimateShort') : '';
   if (!total) {
     contextBar.innerHTML = '';
-    contextLegend.innerHTML = `<div class="context-legend-item"><span>${t('ctxUnknown')}</span></div>`;
-    contextVizUsed.textContent = t('ctxUnknown');
+    contextLegend.innerHTML = `<div class="context-legend-item"><span>${t('ctxUsageUnknown')}</span></div>`;
+    contextVizUsed.textContent = t('ctxUsageUnknown');
     contextVizTotal.textContent = '—';
     return;
   }
@@ -4368,7 +4637,14 @@ function updateContextViz() {
   // Pi's context estimate is authoritative and remains available between turns.
   // Provider usage is used only for the optional cache/message breakdown.
   const providerUsed = input + cacheRead;
-  const totalUsed = authoritativeTokens ?? providerUsed;
+  const totalUsed = authoritativeTokens ?? (usageExplicitlyUnknown ? null : providerUsed);
+  if (totalUsed === null) {
+    contextBar.innerHTML = '';
+    contextLegend.innerHTML = `<div class="context-legend-item"><span>${compactionState.active ? t('workCompacting') : t('ctxUsageAwaitingFresh')}</span></div>`;
+    contextVizUsed.textContent = compactionState.active ? t('workCompacting') : t('ctxUsageAwaitingFresh');
+    contextVizTotal.textContent = `— / ${formatTokens(total)}`;
+    return;
+  }
   const canBreakDown = !!lastUsage && providerUsed > 0 && Math.abs(providerUsed - totalUsed) <= Math.max(1000, totalUsed * 0.2);
   const freshInput = canBreakDown ? input : totalUsed;
   const shownCache = canBreakDown ? cacheRead : 0;
@@ -4409,8 +4685,9 @@ function updateContextViz() {
 
   // Footer
   const pct = Math.round((totalUsed / total) * 100);
+  const displayedUsed = estimateLabel ? `≈${formatTokens(totalUsed)}` : formatTokens(totalUsed);
   contextVizUsed.textContent = `${t('ctxUsedPercent', { pct })}${estimateLabel ? ` · ${estimateLabel}` : ''}`;
-  contextVizTotal.textContent = `${formatTokens(totalUsed)} / ${formatTokens(total)}`;
+  contextVizTotal.textContent = `${displayedUsed} / ${formatTokens(total)}`;
 }
 
 contextCompactNow?.addEventListener('click', async (event) => {

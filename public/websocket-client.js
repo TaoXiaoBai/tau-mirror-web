@@ -20,6 +20,14 @@ export class WebSocketClient extends EventTarget {
     this.resumeHint = null;
     this.probeInFlight = null;
     this.lastForceAt = 0;
+    this._visibilityHandler = () => {
+      if (document.visibilityState === 'hidden') this.stopHeartbeat();
+      else if (this.ws?.readyState === WebSocket.OPEN) {
+        this.sendPing();
+        this.startHeartbeat();
+      }
+    };
+    document.addEventListener('visibilitychange', this._visibilityHandler);
   }
 
   _abandonSocket() {
@@ -143,8 +151,9 @@ export class WebSocketClient extends EventTarget {
 
   startHeartbeat() {
     this.stopHeartbeat();
-    this.heartbeatTimer = setInterval(() => {
-      if (document.visibilityState === 'hidden') return;
+    if (document.visibilityState === 'hidden') return;
+    this.heartbeatTimer = setTimeout(() => {
+      this.heartbeatTimer = null;
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
       if (this.lastPongAt && Date.now() - this.lastPongAt > 28000) {
         console.log('[WS] Heartbeat stalled, reconnecting');
@@ -152,12 +161,13 @@ export class WebSocketClient extends EventTarget {
         return;
       }
       this.sendPing();
+      this.startHeartbeat();
     }, 12000);
   }
 
   stopHeartbeat() {
     if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
+      clearTimeout(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
   }
@@ -217,6 +227,9 @@ export class WebSocketClient extends EventTarget {
       case 'auto_compaction_start':
       case 'auto_compaction_end':
         this.dispatchEvent(new CustomEvent('compactionState', { detail: message }));
+        break;
+      case 'context_usage':
+        this.dispatchEvent(new CustomEvent('contextUsage', { detail: message.contextUsage }));
         break;
       case 'auto_compaction_setting':
         this.dispatchEvent(new CustomEvent('autoCompactionSetting', { detail: message }));

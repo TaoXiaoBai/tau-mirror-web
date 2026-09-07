@@ -76,8 +76,10 @@ export class ToolCardRenderer {
     // Update status
     const statusElement = card.querySelector('.tool-status');
     if (statusElement) {
-      statusElement.className = `tool-status ${toolExecution.status}`;
-      statusElement.textContent = this.getStatusLabel(toolExecution.status);
+      const nextClass = `tool-status ${toolExecution.status}`;
+      const nextLabel = this.getStatusLabel(toolExecution.status);
+      if (statusElement.className !== nextClass) statusElement.className = nextClass;
+      if (statusElement.textContent !== nextLabel) statusElement.textContent = nextLabel;
     }
 
     // Auto-expand when streaming
@@ -140,7 +142,7 @@ export class ToolCardRenderer {
     const { toolCallId, toolName, args } = toolExecution;
 
     const card = document.createElement('div');
-    card.className = 'tool-card';
+    card.className = 'tool-card history';
     card.dataset.toolCallId = toolCallId;
 
     // Header

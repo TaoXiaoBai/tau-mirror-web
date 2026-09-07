@@ -7,19 +7,19 @@ export const themes = {
   night: {
     name: 'Dusk',
     dark: true,
-    colors: ['#212121', '#a0a0a0', '#777777', '#666666'],
+    colors: ['#1b1e22', '#4f78ad', '#9c96cc', '#6fa8b7'],
     vars: {},
   },
   dawn: {
     name: 'Dawn',
     dark: true,
-    colors: ['#1a1d26', '#7a8ab0', '#6a5a80', '#5a7a9a'],
+    colors: ['#1b1d27', '#6574aa', '#b09ac9', '#79a9bd'],
     vars: {},
   },
   midnight: {
     name: 'Midnight',
     dark: true,
-    colors: ['#000000', '#5a7a9a', '#4a5565', '#4a5a72'],
+    colors: ['#0d1014', '#4775a7', '#918abd', '#6796a4'],
     vars: {},
   },
   clean: {

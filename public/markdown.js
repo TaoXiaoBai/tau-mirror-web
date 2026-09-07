@@ -11,13 +11,30 @@ export function renderMarkdown(text) {
   // Normalize line endings
   text = text.replace(/\r\n/g, '\n');
 
-  // Extract code blocks first to protect them
+  // Extract fenced code blocks first to protect their contents from the inline
+  // formatter. Accept both backtick and tilde fences, optional indentation,
+  // language attributes, CRLF, and a closing fence at end-of-input. The old
+  // `\n...``` regex missed valid fences emitted in incremental/final frames.
   const codeBlocks = [];
-  text = text.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
+  text = text.replace(/^ {0,3}(`{3,}|~{3,})[ \t]*([^\r\n]*)\r?\n([\s\S]*?)^[ \t]*\1[ \t]*(?:\r?\n|$)/gm, (_, fence, info, code) => {
     const idx = codeBlocks.length;
-    codeBlocks.push({ lang, code: code.replace(/\n$/, '') });
+    const language = String(info || '').trim().split(/[ \t]+/, 1)[0] || '';
+    codeBlocks.push({ lang: language, code: code.replace(/\r\n/g, '\n').replace(/\n$/, '') });
+    // The regex consumes the closing fence's newline. Restore a block boundary
+    // so following prose cannot stick to the placeholder and disappear.
+    return `%%CODEBLOCK_${idx}%%\n`;
+  });
+
+  // A provider may finish on an incomplete fence (or the browser may receive
+  // the final frame before the synthetic streaming close is painted). Do not
+  // discard that text: treat the remainder as a code block too.
+  text = text.replace(/^ {0,3}(`{3,}|~{3,})[ \t]*([^\r\n]*)\r?\n([\s\S]*)$/m, (_, fence, info, code) => {
+    const idx = codeBlocks.length;
+    const language = String(info || '').trim().split(/[ \t]+/, 1)[0] || '';
+    codeBlocks.push({ lang: language, code: String(code || '').replace(/\r\n/g, '\n').replace(/\n$/, '') });
     return `%%CODEBLOCK_${idx}%%`;
   });
+
 
   // Extract standalone display math blocks ($$...$$ on their own lines).
   // Multiline ^/$ match only when $$ is alone on a line (with optional whitespace).

@@ -27,6 +27,11 @@
       var wantsDark=mode==='dark'||(mode==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme:dark)').matches)||(mode==='time'&&(new Date().getHours()>=19||new Date().getHours()<7));
       var t=mode==='manual'&&v.indexOf(saved)!==-1?saved:(mode==='light'?l:(wantsDark?d:l));
       document.documentElement.setAttribute('data-theme',t);
+      var cw=parseInt(localStorage.getItem('tau-content-width')||'',10);
+      if(isFinite(cw)){
+        document.documentElement.style.setProperty('--tau-content-width-manual',Math.max(640,Math.min(2000,cw))+'px');
+        document.documentElement.classList.add('content-width-manual');
+      }
       var pref=localStorage.getItem('tau-lang');
       var zh=false;
       if(pref==='zh')zh=true;
@@ -150,6 +155,9 @@
         </div>
       </div>
 
+      <div class="conversation-resize-handle conversation-resize-handle-left" id="conversation-resize-left" role="separator" aria-orientation="vertical" aria-label="Resize conversation width" data-i18n-aria="resizeConversation"></div>
+      <div class="conversation-resize-handle conversation-resize-handle-right" id="conversation-resize-right" role="separator" aria-orientation="vertical" aria-label="Resize conversation width" data-i18n-aria="resizeConversation"></div>
+
       <!-- Pi extension interaction tray. It stays above the composer and the
            message viewport reserves its measured height, so prompts never hide output. -->
       <div id="dialog-container" class="hidden" aria-live="polite"></div>
@@ -254,6 +262,15 @@
           </div>
           <p class="settings-inline-hint" id="appearance-mode-hint" data-i18n="appearanceSystemHint">Uses your operating system light/dark setting.</p>
           <div class="theme-grid" id="theme-grid"></div>
+          <div class="settings-row settings-row-stacked-mobile content-width-setting">
+            <span class="settings-label" data-i18n="contentWidth">Content width</span>
+            <div class="content-width-controls">
+              <input type="range" id="content-width-range" min="640" max="2000" step="10" value="1180" aria-label="Content width" data-i18n-aria="contentWidth">
+              <output id="content-width-value" for="content-width-range">Auto</output>
+              <button type="button" class="settings-value-btn" id="content-width-auto" data-i18n="contentWidthAuto">Auto</button>
+            </div>
+          </div>
+          <p class="settings-inline-hint" data-i18n="contentWidthHint">Drag either edge of the conversation on desktop, or use this slider. Double-click an edge to restore automatic width.</p>
         </div>
         <div class="settings-section">
           <div class="settings-section-title" data-i18n="conversation">Conversation</div>

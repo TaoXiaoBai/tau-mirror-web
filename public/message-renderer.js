@@ -96,6 +96,15 @@ export class MessageRenderer {
     this._scrollEpoch = 0;
     this._streamingPaintTimers = new Map();
     this._mountTarget = null;
+    this._visibilityHandler = () => {
+      if (document.visibilityState === 'hidden') {
+        for (const timer of this._thinkingTimers.values()) clearTimeout(timer);
+        for (const thinkingDiv of this._thinkingTimers.keys()) this._thinkingTimers.set(thinkingDiv, null);
+      } else {
+        for (const thinkingDiv of this._thinkingTimers.keys()) this._startThinkingClock(thinkingDiv);
+      }
+    };
+    document.addEventListener('visibilitychange', this._visibilityHandler);
 
     this.container.addEventListener('click', (event) => {
       const toggle = event.target.closest?.('.thinking-toggle[data-lazy-thinking]');
@@ -115,7 +124,7 @@ export class MessageRenderer {
   }
 
   clear() {
-    for (const timer of this._thinkingTimers.values()) clearInterval(timer);
+    for (const timer of this._thinkingTimers.values()) clearTimeout(timer);
     this._thinkingTimers.clear();
     this._lazyThinking.clear();
     if (this._bottomScrollFrame !== null) cancelAnimationFrame(this._bottomScrollFrame);
@@ -240,14 +249,26 @@ export class MessageRenderer {
       hasMath = hasMathDelimiters(message.content);
       contentHtml = isStreaming ? this.escapeHtml(message.content) : renderMarkdown(message.content);
     } else if (Array.isArray(message.content)) {
+      // Providers may split one Markdown document into several adjacent text
+      // blocks. Render adjacent text as one document so fences/tables/emphasis
+      // can span block boundaries without disappearing or being malformed.
+      let textRun = '';
+      const flushTextRun = () => {
+        if (!textRun) return;
+        hasMath ||= hasMathDelimiters(textRun);
+        contentHtml += isStreaming ? this.escapeHtml(textRun) : renderMarkdown(textRun);
+        textRun = '';
+      };
       for (const block of message.content) {
-        if (block.type === 'text') {
-          hasMath ||= hasMathDelimiters(block.text);
-          contentHtml += isStreaming ? this.escapeHtml(block.text) : renderMarkdown(block.text);
+        if (!block) continue;
+        if (block.type === 'text' && typeof block.text === 'string') {
+          textRun += block.text;
         } else if (block.type === 'thinking') {
+          flushTextRun();
           contentHtml += this.renderThinkingBlock(block.thinking, isHistory);
         }
       }
+      flushTextRun();
     }
 
     // Usage/cost info
@@ -323,21 +344,26 @@ export class MessageRenderer {
       thinkingDiv.dataset.userToggled = 'true';
     });
 
-    const updateElapsed = () => {
-      if (!thinkingDiv.isConnected) {
-        const staleTimer = this._thinkingTimers.get(thinkingDiv);
-        if (staleTimer) clearInterval(staleTimer);
-        this._thinkingTimers.delete(thinkingDiv);
-        return;
-      }
-      const elapsed = Math.max(0, performance.now() - Number(thinkingDiv.dataset.startedAt || performance.now()));
-      const duration = thinkingDiv.querySelector('.thinking-duration');
-      if (duration) duration.textContent = `${(elapsed / 1000).toFixed(1)} 秒`;
-    };
-    const timer = setInterval(updateElapsed, 250);
-    this._thinkingTimers.set(thinkingDiv, timer);
     contentDiv.prepend(thinkingDiv);
+    this._thinkingTimers.set(thinkingDiv, null);
+    this._startThinkingClock(thinkingDiv);
     return thinkingDiv;
+  }
+
+  _startThinkingClock(thinkingDiv) {
+    const existing = this._thinkingTimers.get(thinkingDiv);
+    if (existing) clearTimeout(existing);
+    if (!thinkingDiv?.isConnected || document.visibilityState === 'hidden' || !thinkingDiv.classList.contains('is-active')) {
+      if (!thinkingDiv?.isConnected) this._thinkingTimers.delete(thinkingDiv);
+      else this._thinkingTimers.set(thinkingDiv, null);
+      return;
+    }
+    const elapsed = Math.max(0, performance.now() - Number(thinkingDiv.dataset.startedAt || performance.now()));
+    const duration = thinkingDiv.querySelector('.thinking-duration');
+    const next = `${(elapsed / 1000).toFixed(1)} 秒`;
+    if (duration && duration.textContent !== next) duration.textContent = next;
+    const timer = setTimeout(() => this._startThinkingClock(thinkingDiv), 250);
+    this._thinkingTimers.set(thinkingDiv, timer);
   }
 
   appendStreamingThinking(messageElement, delta) {
@@ -346,9 +372,13 @@ export class MessageRenderer {
     const contentEl = thinkingDiv?.querySelector('.thinking-content');
     if (!contentEl) return;
     contentEl.appendChild(document.createTextNode(delta));
-    // Keep the newest reasoning visible inside the compact scroll area. This is
-    // called once per animation frame by app.js, not once per transport chunk.
-    contentEl.scrollTop = contentEl.scrollHeight;
+    // Reading scrollHeight forces layout. Follow live reasoning at a natural
+    // cadence instead of forcing a synchronous layout on every transport frame.
+    const now = performance.now();
+    if (contentEl.classList.contains('expanded') && now - Number(contentEl.dataset.lastFollowAt || 0) >= 80) {
+      contentEl.dataset.lastFollowAt = String(now);
+      contentEl.scrollTop = contentEl.scrollHeight;
+    }
   }
 
   finishStreamingThinking(messageElement) {
@@ -356,7 +386,7 @@ export class MessageRenderer {
     if (!thinkingDiv || !thinkingDiv.classList.contains('is-active')) return;
     thinkingDiv.classList.remove('is-active');
     const timer = this._thinkingTimers.get(thinkingDiv);
-    if (timer) clearInterval(timer);
+    if (timer) clearTimeout(timer);
     this._thinkingTimers.delete(thinkingDiv);
 
     const label = thinkingDiv.querySelector('.thinking-label-text');
@@ -394,7 +424,12 @@ export class MessageRenderer {
     // whole growing markdown document on every frame is still O(n²) for long
     // answers. Keep raw text lossless and schedule one trailing paint.
     const length = textNode.dataset.raw.length;
-    const minInterval = length > 100000 ? 140 : length > 40000 ? 75 : length > 12000 ? 32 : 0;
+    // Rendering Markdown is substantially more expensive than appending text.
+    // Keep transport fully lossless but cap visual paints to a natural cadence;
+    // the final message event always forces the authoritative full render.
+    const minInterval = document.visibilityState === 'hidden'
+      ? 240
+      : length > 100000 ? 160 : length > 40000 ? 90 : length > 12000 ? 48 : 24;
     const wait = minInterval - (performance.now() - Number(textNode.dataset.lastPaintAt || 0));
     if (wait > 0) {
       if (!this._streamingPaintTimers.has(textNode)) {
@@ -593,9 +628,13 @@ export class MessageRenderer {
           this._renderMath(el);
           i++;
         }
-        if (i < pending.length) setTimeout(step, 12);
+        if (i < pending.length) schedule(step);
       };
-      step();
+      const schedule = (callback) => {
+        if ('requestIdleCallback' in window) requestIdleCallback(callback, { timeout: 120 });
+        else setTimeout(callback, 16);
+      };
+      schedule(step);
     });
   }
 }

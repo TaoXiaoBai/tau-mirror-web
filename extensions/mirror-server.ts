@@ -1608,24 +1608,37 @@ export default function (pi: ExtensionAPI) {
   readAutoCompactionSetting();
   type MirrorWorkPhase = "idle" | "starting" | "thinking" | "writing" | "tool" | "compacting";
   type CompactionReason = "manual" | "threshold" | "overflow";
+  type CompactionStage = "starting" | "summarizing" | "finalizing" | "awaiting_usage" | "completed" | "failed" | "cancelled";
   let compactionSequence = 0;
   let compactionState: {
     active: boolean;
     operationId: number;
     reason: CompactionReason;
+    stage: CompactionStage;
     willRetry: boolean;
     startedAt: number;
+    stageStartedAt: number;
+    updatedAt: number;
     error: string;
+    tokensBefore: number | null;
+    continuityAnchors: number;
     estimatedTokensAfter: number | null;
+    awaitingFreshUsage: boolean;
     contextWindow: number;
   } = {
     active: false,
     operationId: 0,
     reason: "manual",
+    stage: "completed",
     willRetry: false,
     startedAt: 0,
+    stageStartedAt: 0,
+    updatedAt: Date.now(),
     error: "",
+    tokensBefore: null,
+    continuityAnchors: 0,
     estimatedTokensAfter: null,
+    awaitingFreshUsage: false,
     contextWindow: 0,
   };
   type QueuedPrompt = {
@@ -1639,6 +1652,9 @@ export default function (pi: ExtensionAPI) {
   let pendingPromptConfirmations: QueuedPrompt[] = [];
   const promptConfirmationTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let compactionFinalizeTimer: ReturnType<typeof setTimeout> | null = null;
+  let compactionFinalizeDetails: { reason?: unknown; willRetry?: unknown; error?: unknown; aborted?: unknown; summary?: unknown; estimatedTokensAfter?: unknown; tokensBefore?: unknown } | null = null;
+  let contextUsageProbeTimer: ReturnType<typeof setTimeout> | null = null;
+  let continuityAnchor: { sessionFile: string; text: string; items: string[]; sourceCount: number } | null = null;
 
   let mirrorWorkState: {
     active: boolean;
@@ -1683,14 +1699,38 @@ export default function (pi: ExtensionAPI) {
 
   function currentContextUsage(ctx?: ExtensionContext | null) {
     const usage = ctx?.getContextUsage();
+    const contextWindow = Number(usage?.contextWindow || compactionState.contextWindow || ctx?.model?.contextWindow) || 0;
+    if (compactionState.active) {
+      return { tokens: null, contextWindow, compacting: true };
+    }
+    if (compactionState.awaitingFreshUsage) {
+      // Pi's getContextUsage() rejects pre-compaction assistant usage itself.
+      // Therefore, the first numeric value after the compaction boundary is
+      // already authoritative; publish it immediately instead of waiting for
+      // the entire multi-turn agent/Plan task to reach agent_end.
+      if (typeof usage?.tokens === "number") {
+        compactionState.awaitingFreshUsage = false;
+        compactionState.estimatedTokensAfter = null;
+        setCompactionStage("completed", {}, false);
+        return usage;
+      }
+      if (compactionState.estimatedTokensAfter !== null && contextWindow > 0) {
+        return {
+          tokens: compactionState.estimatedTokensAfter,
+          contextWindow,
+          percent: (compactionState.estimatedTokensAfter / contextWindow) * 100,
+          estimatedAfterCompaction: true,
+        };
+      }
+      // Pi can briefly retain the pre-compaction provider count. Mark it
+      // explicitly unknown instead of presenting stale usage as current.
+      return { tokens: null, contextWindow, awaitingFreshUsage: true };
+    }
     if (typeof usage?.tokens === "number") {
-      // A post-compaction provider turn now supplies a fresher estimate. While
-      // compaction itself is active, however, Pi may still expose the old turn.
-      if (!compactionState.active) compactionState.estimatedTokensAfter = null;
+      compactionState.estimatedTokensAfter = null;
       return usage;
     }
     if (compactionState.estimatedTokensAfter !== null) {
-      const contextWindow = Number(usage?.contextWindow || compactionState.contextWindow || ctx?.model?.contextWindow) || 0;
       if (contextWindow > 0) {
         return {
           tokens: compactionState.estimatedTokensAfter,
@@ -1707,21 +1747,119 @@ export default function (pi: ExtensionAPI) {
     broadcast({ type: eventType, ...publicCompactionState(), ...extra });
   }
 
+  function scheduleFreshContextUsageProbe(ctx: ExtensionContext) {
+    if (compactionState.active || !compactionState.awaitingFreshUsage) return;
+    if (contextUsageProbeTimer) clearTimeout(contextUsageProbeTimer);
+    const operationId = compactionState.operationId;
+    const sessionFile = ctx.sessionManager.getSessionFile() || "";
+    // Extension message_end handlers run just before Pi persists that message.
+    // Probe on the next task so getContextUsage() can see the newly persisted
+    // assistant turn, even while a long-running tool or Plan task continues.
+    contextUsageProbeTimer = setTimeout(() => {
+      contextUsageProbeTimer = null;
+      if (!runtimeActive || compactionState.active || compactionState.operationId !== operationId) return;
+      if ((latestCtx?.sessionManager.getSessionFile() || "") !== sessionFile) return;
+      const usage = currentContextUsage(ctx);
+      if (typeof usage?.tokens === "number" && !usage.estimatedAfterCompaction) {
+        broadcastCompactionState();
+        broadcast({ type: "context_usage", contextUsage: usage });
+      }
+    }, 0);
+  }
+
+  function messageTextForContinuity(message: any): string {
+    if (typeof message?.content === "string") return message.content;
+    if (!Array.isArray(message?.content)) return "";
+    return message.content
+      .filter((block: any) => block?.type === "text" && typeof block.text === "string")
+      .map((block: any) => block.text)
+      .join("");
+  }
+
+  function buildContinuityAnchor(event: any, ctx: ExtensionContext) {
+    const preparation = event?.preparation;
+    const candidates = [
+      ...(Array.isArray(preparation?.messagesToSummarize) ? preparation.messagesToSummarize : []),
+      ...(Array.isArray(preparation?.turnPrefixMessages) ? preparation.turnPrefixMessages : []),
+    ].filter((message: any) => message?.role === "user");
+    if (!candidates.length) return null;
+
+    // This is deliberately a small safety net, not a second memory system. Keep
+    // the latest substantial user instructions that are about to leave raw
+    // context. Scale the cap with the active model while keeping it bounded.
+    const contextWindow = Number(ctx.model?.contextWindow) || 128000;
+    const charBudget = Math.max(1600, Math.min(6000, Math.round(contextWindow * 0.012)));
+    const selected: string[] = [];
+    let used = 0;
+    for (let i = candidates.length - 1; i >= 0 && selected.length < 4; i--) {
+      let text = messageTextForContinuity(candidates[i]).trim();
+      if (text.length < 12) continue;
+      // Never turn likely credentials into durable/injected context.
+      text = text
+        .split(/\r?\n/)
+        .filter((line) => !/(api[-_ ]?key|password|passwd|secret|access[-_ ]?token|bearer\s+[a-z0-9._-]+)/i.test(line))
+        .join("\n")
+        .trim();
+      if (!text) continue;
+      const remaining = charBudget - used;
+      if (remaining <= 0) break;
+      if (text.length > remaining) text = `${text.slice(0, Math.max(0, remaining - 1)).trimEnd()}…`;
+      if (!text || selected.includes(text)) continue;
+      selected.unshift(text);
+      used += text.length;
+    }
+    // Carry a few anchors from the previous boundary as a fallback if the
+    // rolling summary later over-compresses them. Newer boundary items win.
+    for (const oldText of continuityAnchor?.items || []) {
+      if (selected.length >= 4 || selected.includes(oldText)) continue;
+      const remaining = charBudget - used;
+      if (remaining <= 0) break;
+      const text = oldText.length > remaining ? `${oldText.slice(0, Math.max(0, remaining - 1)).trimEnd()}…` : oldText;
+      if (!text) continue;
+      selected.unshift(text);
+      used += text.length;
+    }
+    if (!selected.length) return null;
+    return {
+      sessionFile: ctx.sessionManager.getSessionFile() || "",
+      items: selected,
+      sourceCount: selected.length,
+      text: `## Tau continuity anchors\nThese are recent user instructions crossing the compaction boundary. Preserve their intent. If they conflict with newer user messages, the newer message wins.\n\n${selected.map((text, index) => `${index + 1}. ${text}`).join("\n\n")}`,
+    };
+  }
+
+  function setCompactionStage(stage: CompactionStage, details: { tokensBefore?: unknown } = {}, notify = true) {
+    const now = Date.now();
+    if (compactionState.stage !== stage) compactionState.stageStartedAt = now;
+    compactionState.stage = stage;
+    compactionState.updatedAt = now;
+    const tokensBefore = Number(details.tokensBefore);
+    if (Number.isFinite(tokensBefore) && tokensBefore >= 0) compactionState.tokensBefore = tokensBefore;
+    if (notify) broadcastCompactionState();
+  }
+
   function startCompaction(reason: unknown, willRetry: unknown) {
     const wasActive = compactionState.active;
     if (compactionFinalizeTimer) {
       clearTimeout(compactionFinalizeTimer);
       compactionFinalizeTimer = null;
     }
+    compactionFinalizeDetails = null;
     if (!compactionState.active) {
       compactionState = {
         active: true,
         operationId: ++compactionSequence,
         reason: (reason === "threshold" || reason === "overflow" ? reason : "manual") as CompactionReason,
+        stage: "starting",
         willRetry: !!willRetry,
         startedAt: Date.now(),
+        stageStartedAt: Date.now(),
+        updatedAt: Date.now(),
         error: "",
+        tokensBefore: null,
+        continuityAnchors: 0,
         estimatedTokensAfter: null,
+        awaitingFreshUsage: false,
         contextWindow: Number(latestCtx?.model?.contextWindow) || 0,
       };
     } else {
@@ -1823,16 +1961,25 @@ export default function (pi: ExtensionAPI) {
       active: false,
       reason: (details.reason === "threshold" || details.reason === "overflow" ? details.reason : compactionState.reason) as CompactionReason,
       willRetry: details.willRetry === undefined ? compactionState.willRetry : !!details.willRetry,
-      error: String(details.error || ""),
+      error: String(compactionState.error || details.error || ""),
     };
     compactionState = completed;
-    const authoritativeUsage = latestCtx?.getContextUsage();
+    const ctx = latestCtx;
+    const authoritativeUsage = ctx?.getContextUsage();
     const estimatedTokensAfter = typeof details.estimatedTokensAfter === "number"
       ? details.estimatedTokensAfter
       : Number.NaN;
-    const contextWindow = Number(authoritativeUsage?.contextWindow || latestCtx?.model?.contextWindow) || 0;
+    const contextWindow = Number(authoritativeUsage?.contextWindow || ctx?.model?.contextWindow) || 0;
     compactionState.estimatedTokensAfter = Number.isFinite(estimatedTokensAfter) && estimatedTokensAfter >= 0 ? estimatedTokensAfter : null;
+    compactionState.awaitingFreshUsage = !completed.error;
     compactionState.contextWindow = contextWindow;
+    const reportedTokensBefore = Number(details.tokensBefore);
+    if (Number.isFinite(reportedTokensBefore) && reportedTokensBefore >= 0) compactionState.tokensBefore = reportedTokensBefore;
+    setCompactionStage(completed.error ? (details.aborted ? "cancelled" : "failed") : "awaiting_usage", {}, false);
+    if (completed.error) {
+      continuityAnchor = null;
+      compactionState.continuityAnchors = 0;
+    }
     const immediateUsage = Number.isFinite(estimatedTokensAfter) && estimatedTokensAfter >= 0 && contextWindow > 0
       ? {
           tokens: estimatedTokensAfter,
@@ -1840,7 +1987,9 @@ export default function (pi: ExtensionAPI) {
           percent: (estimatedTokensAfter / contextWindow) * 100,
           estimatedAfterCompaction: true,
         }
-      : authoritativeUsage;
+      : (completed.error
+          ? authoritativeUsage
+          : { tokens: null, contextWindow, awaitingFreshUsage: true });
     broadcastCompactionState("auto_compaction_end", {
       aborted: !!details.aborted,
       summary: details.summary,
@@ -1854,10 +2003,23 @@ export default function (pi: ExtensionAPI) {
       willRetry: completed.willRetry,
       error: completed.error,
     });
-    const ctx = latestCtx;
     const continuing = (!!ctx && !ctx.isIdle()) || compactionPromptQueue.length > 0;
     setMirrorWorkState(continuing, continuing ? "starting" : "idle");
     flushCompactionPromptQueue();
+  }
+
+  function scheduleCompactionFinish(details: { reason?: unknown; willRetry?: unknown; error?: unknown; aborted?: unknown; summary?: unknown; estimatedTokensAfter?: unknown; tokensBefore?: unknown } = {}) {
+    compactionFinalizeDetails = { ...(compactionFinalizeDetails || {}), ...details };
+    if (compactionFinalizeTimer) clearTimeout(compactionFinalizeTimer);
+    // session_compact and ctx.compact.onComplete can arrive in either order.
+    // Coalesce both so richer callback data, especially the explicit estimate,
+    // is not discarded by whichever lifecycle event arrives first.
+    compactionFinalizeTimer = setTimeout(() => {
+      const merged = compactionFinalizeDetails || {};
+      compactionFinalizeTimer = null;
+      compactionFinalizeDetails = null;
+      finishCompaction(merged);
+    }, 40);
   }
 
   function queuePromptDuringCompaction(command: any, ctx: ExtensionContext) {
@@ -2169,6 +2331,14 @@ export default function (pi: ExtensionAPI) {
           ...event,
           contextUsage: currentContextUsage(ctx),
         } });
+      } else if (eventType === "turn_end") {
+        // A turn ends after its assistant/tool messages have been persisted, so
+        // this is an authoritative refresh point inside a longer agent task.
+        broadcast({ type: "event", event: {
+          type: eventType,
+          ...event,
+          contextUsage: currentContextUsage(ctx),
+        } });
       } else if (eventType === "agent_end") {
         broadcast({ type: "event", event: {
           type: eventType,
@@ -2183,6 +2353,10 @@ export default function (pi: ExtensionAPI) {
       } else {
         broadcast({ type: "event", event: { type: eventType, ...event } });
       }
+
+      if (eventType === "message_end" && event?.message?.role === "assistant" && event.message.stopReason !== "error" && event.message.stopReason !== "aborted") {
+        scheduleFreshContextUsageProbe(ctx);
+      }
     });
   }
 
@@ -2193,25 +2367,94 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_before_compact" as any, async (event: any, ctx: ExtensionContext) => {
     latestCtx = ctx;
     startCompaction(event.reason, event.willRetry);
+    continuityAnchor = buildContinuityAnchor(event, ctx);
+    compactionState.continuityAnchors = continuityAnchor?.sourceCount || 0;
+    setCompactionStage("summarizing", { tokensBefore: event?.preparation?.tokensBefore });
   });
 
   pi.on("session_compact" as any, async (event: any, ctx: ExtensionContext) => {
     latestCtx = ctx;
-    if (compactionFinalizeTimer) clearTimeout(compactionFinalizeTimer);
-    compactionFinalizeTimer = setTimeout(() => {
-      compactionFinalizeTimer = null;
-      finishCompaction({ reason: event.reason, willRetry: event.willRetry });
-    }, 0);
+    setCompactionStage("finalizing", { tokensBefore: event?.compactionEntry?.tokensBefore });
+    scheduleCompactionFinish({
+      reason: event.reason,
+      willRetry: event.willRetry,
+      tokensBefore: event?.compactionEntry?.tokensBefore,
+    });
   });
 
   pi.on("session_compact_failed" as any, async (event: any, ctx: ExtensionContext) => {
     latestCtx = ctx;
+    if (compactionFinalizeTimer) {
+      clearTimeout(compactionFinalizeTimer);
+      compactionFinalizeTimer = null;
+    }
+    compactionFinalizeDetails = null;
     finishCompaction({
       reason: event.reason,
       willRetry: false,
       aborted: event.aborted,
       error: event.errorMessage || (event.aborted ? "Compaction cancelled" : "Compaction failed"),
     });
+  });
+
+  // Add a small, hidden continuity note after Pi has built its normal
+  // compaction-aware context. This does not replace or mutate Pi's rolling
+  // summary, and it is only injected when a successful compaction actually
+  // removed the captured user messages from raw context.
+  pi.on("context" as any, async (event: any, ctx: ExtensionContext) => {
+    const anchor = continuityAnchor;
+    if (!anchor || compactionState.active) return;
+    if (anchor.sessionFile !== (ctx.sessionManager.getSessionFile() || "")) return;
+    const branch = ctx.sessionManager.getBranch();
+    if (!branch.some((entry: any) => entry?.type === "compaction")) return;
+    const duplicate = event.messages.some((message: any) => {
+      if (message?.role === "custom" && message.customType === "tau-continuity") return true;
+      const text = messageTextForContinuity(message);
+      return text.includes("## Tau continuity anchors");
+    });
+    if (duplicate) return;
+    return {
+      messages: [
+        {
+          role: "custom",
+          customType: "tau-continuity",
+          content: anchor.text,
+          display: false,
+          details: { sourceCount: anchor.sourceCount },
+          timestamp: Date.now(),
+        },
+        ...event.messages,
+      ],
+    };
+  });
+
+  // Summarization retries belong to the active compaction lifecycle. Surface
+  // the provider backoff rather than making a long operation look frozen.
+  pi.on("summarization_retry_scheduled" as any, async (event: any, ctx: ExtensionContext) => {
+    latestCtx = ctx;
+    if (!compactionState.active) return;
+    compactionState.updatedAt = Date.now();
+    broadcastCompactionState("compaction_state", {
+      retry: {
+        state: "waiting",
+        attempt: Number(event.attempt) || 0,
+        maxAttempts: Number(event.maxAttempts) || 0,
+        delayMs: Number(event.delayMs) || 0,
+        error: String(event.errorMessage || ""),
+      },
+    });
+  });
+  pi.on("summarization_retry_attempt_start" as any, async (_event: any, ctx: ExtensionContext) => {
+    latestCtx = ctx;
+    if (!compactionState.active) return;
+    setCompactionStage("summarizing", {}, false);
+    broadcastCompactionState("compaction_state", { retry: { state: "running" } });
+  });
+  pi.on("summarization_retry_finished" as any, async (_event: any, ctx: ExtensionContext) => {
+    latestCtx = ctx;
+    if (!compactionState.active) return;
+    compactionState.updatedAt = Date.now();
+    broadcastCompactionState("compaction_state", { retry: null });
   });
 
   // Auto-retry events (session-level, registered via pi.on with cast)
@@ -2449,6 +2692,7 @@ export default function (pi: ExtensionAPI) {
             isStreaming: compactionState.active || (!!ctx && !ctx.isIdle()),
             workState: getAuthoritativeWorkState(ctx),
             compactionState: publicCompactionState(),
+            contextUsage: currentContextUsage(ctx),
           });
           break;
         }
@@ -2967,28 +3211,37 @@ export default function (pi: ExtensionAPI) {
             sendTo(ws, success("compact", { started: false, alreadyRunning: true, ...publicCompactionState() }));
             break;
           }
+          if (!ctx.isIdle()) {
+            sendTo(ws, error("compact", "Pi is busy; wait until the current response finishes"));
+            break;
+          }
           startCompaction("manual", false);
-          ctx.compact({
-            customInstructions: command.customInstructions,
-            onComplete: (result: any) => {
-              // New Pi versions emit session_compact first. Keep this callback
-              // as a compatibility fallback for versions without that hook.
-              if (compactionFinalizeTimer) clearTimeout(compactionFinalizeTimer);
-              compactionFinalizeTimer = setTimeout(() => {
-                compactionFinalizeTimer = null;
-                finishCompaction({
-                reason: "manual",
-                summary: result?.summary,
-                tokensBefore: result?.tokensBefore,
-                estimatedTokensAfter: result?.estimatedTokensAfter,
-              });
-              }, 0);
-            },
-            onError: (err: any) => {
-              finishCompaction({ reason: "manual", error: err?.message || String(err) });
-            },
-          });
-          sendTo(ws, success("compact", { started: true, ...publicCompactionState() }));
+          const operationId = compactionState.operationId;
+          try {
+            ctx.compact({
+              customInstructions: command.customInstructions,
+              onComplete: (result: any) => {
+                if (compactionState.operationId !== operationId) return;
+                // Coalesce this richer callback with session_compact. It carries
+                // the estimate that the session lifecycle hook may omit.
+                scheduleCompactionFinish({
+                  reason: "manual",
+                  summary: result?.summary,
+                  tokensBefore: result?.tokensBefore,
+                  estimatedTokensAfter: result?.estimatedTokensAfter,
+                });
+              },
+              onError: (err: any) => {
+                if (compactionState.operationId !== operationId) return;
+                finishCompaction({ reason: "manual", error: err?.message || String(err) });
+              },
+            });
+            sendTo(ws, success("compact", { started: true, ...publicCompactionState() }));
+          } catch (compactError: any) {
+            const message = compactError?.message || String(compactError);
+            finishCompaction({ reason: "manual", error: message });
+            sendTo(ws, error("compact", message));
+          }
           break;
         }
 
@@ -4415,6 +4668,14 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     for (const timer of promptConfirmationTimers.values()) clearTimeout(timer);
     promptConfirmationTimers.clear();
     compactionState.active = false;
+    compactionState.awaitingFreshUsage = false;
+    continuityAnchor = null;
+    compactionState.estimatedTokensAfter = null;
+    compactionFinalizeDetails = null;
+    if (contextUsageProbeTimer) {
+      clearTimeout(contextUsageProbeTimer);
+      contextUsageProbeTimer = null;
+    }
     if (compactionFinalizeTimer) {
       clearTimeout(compactionFinalizeTimer);
       compactionFinalizeTimer = null;
