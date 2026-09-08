@@ -2892,8 +2892,17 @@ function openThinkingMenu() {
         // Pi may clamp unsupported levels for a model. Display the effective
         // level returned by the backend, not merely the requested one.
         currentThinkingLevel = data.data?.level || level.id;
+        if (data.data?.planMode) applyPlanModeState(data.data.planMode);
         updateThinkingBtn();
-        showToast(`思考强度：${thinkingLevelDisplay(currentThinkingLevel)}`, 'success', 2200);
+        if (data.data?.resumeWarning) {
+          showToast(`思考强度已切换为 ${thinkingLevelDisplay(currentThinkingLevel)}，但计划自动续接失败：${data.data.resumeWarning}`, 'error', 5000);
+        } else if (data.data?.interrupted && data.data?.resumedPlan) {
+          showToast(`已中断旧请求并切换思考强度，正在继续计划`, 'success', 3200);
+        } else if (data.data?.interrupted) {
+          showToast(`已停止当前回复；思考强度：${thinkingLevelDisplay(currentThinkingLevel)}`, 'success', 2800);
+        } else {
+          showToast(`思考强度：${thinkingLevelDisplay(currentThinkingLevel)}`, 'success', 2200);
+        }
       }
     });
     thinkingMenu.appendChild(item);

@@ -2429,6 +2429,22 @@ body.resizing-conversation #dialog-container .dialog {
   display: contents;
 }
 
+/* Inline code is a single semantic token. Let the browser move the entire chip
+   to the next line instead of wrapping identifiers at hyphens (for example,
+   `credential-manager-core`). Exceptionally long tokens scroll inside the chip
+   rather than widening the conversation track. */
+.message-content :not(pre) > code,
+.streaming-text :not(pre) > code,
+.stream-stable :not(pre) > code,
+.stream-live :not(pre) > code {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+  vertical-align: -0.25em;
+}
+
 /* Keep every markdown branch shrinkable. Without min-width:0, a long code
    line can make nested flex/grid items choose a different effective width. */
 .message-content,

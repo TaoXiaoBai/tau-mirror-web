@@ -2053,6 +2053,45 @@ export default function (pi: ExtensionAPI) {
     return operation;
   }
 
+  async function interruptForLiveControl(ctx: ExtensionContext, commandName: string) {
+    const wasBusy = !ctx.isIdle();
+    if (!wasBusy) return { wasBusy: false, planWasActive: false, error: "" };
+    if (compactionState.active) {
+      return { wasBusy: true, planWasActive: false, error: "Context compaction is in progress; wait for it to finish" };
+    }
+
+    // Resolve Plan ownership before aborting. The cached event-bus state can lag
+    // by a tick, and aborting first lets Plan continuation race the control.
+    const freshPlan = await requestPlanMode("get_state", {}, 800);
+    if (freshPlan.available && !freshPlan.error) planModeState = freshPlan;
+    const planWasActive = planModeState.enabled === true || planModeState.executing === true;
+    if (planWasActive) {
+      const paused = await requestPlanMode("pause_for_model_switch", {}, 1200);
+      if (!paused.available || paused.error) {
+        return { wasBusy: true, planWasActive, error: `Could not pause Plan Mode for ${commandName}: ${paused.error || "Plan Mode unavailable"}` };
+      }
+      planModeState = paused;
+    }
+
+    ctx.abort();
+    if (!await waitForRuntimeIdle(ctx, 12000)) {
+      if (planWasActive) await requestPlanMode("resume", {}, 2500);
+      return { wasBusy: true, planWasActive, error: `Timed out waiting for the current response to stop before ${commandName}` };
+    }
+    return { wasBusy: true, planWasActive, error: "" };
+  }
+
+  async function resumePlanAfterLiveControl(planWasActive: boolean) {
+    if (!planWasActive) return { resumedPlan: false, resumeWarning: "" };
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const resumed = await requestPlanMode("resume", {}, 2500);
+    if (!resumed.available || resumed.error) {
+      return { resumedPlan: false, resumeWarning: resumed.error || "Plan Mode unavailable" };
+    }
+    planModeState = resumed;
+    return { resumedPlan: true, resumeWarning: "" };
+  }
+
   // Pending authoritative Plan Mode requests. The plan extension replies on the
   // shared event bus with the same requestId; Tau never guesses the next state.
   const pendingPlanRequests = new Map<string, (state: any) => void>();
@@ -2981,77 +3020,27 @@ export default function (pi: ExtensionAPI) {
               : `没有找到模型 ${wantedProvider} :: ${wantedId}（该供应商尚未加载）`));
             break;
           }
-          let wasBusy = !ctx.isIdle();
-          // Model switching is safe during a live turn: stop the current
-          // provider request, wait for Pi to settle, then apply the new model.
-          // Plan Mode has its own pause/resume path below; ordinary turns do
-          // not need to be rejected merely because streaming is active.
-          if (wasBusy && !planModeState.enabled && !planModeState.executing) {
-            ctx.abort();
-            if (!await waitForRuntimeIdle(ctx, 12000)) {
-              sendTo(ws, error("set_model", "Timed out waiting for the current response to stop"));
-              break;
-            }
-            wasBusy = false;
-          }
-          // Refresh Plan Mode ownership before deciding whether an active turn
-          // may be interrupted; the cached broadcast can lag by a tick.
-          if (wasBusy) {
-            const currentPlanState = await requestPlanMode("get_state", {}, 800);
-            if (currentPlanState.available && !currentPlanState.error) {
-              planModeState = currentPlanState;
-            }
-          }
-          const planWasActive = planModeState.enabled === true || planModeState.executing === true;
-          if (wasBusy && !planWasActive) {
-            sendTo(ws, error("set_model", "Pi is busy; model hot-switching is available only while Plan Mode is active"));
+          // A model request captures its model at start, so changing only Pi's
+          // stored selection while it streams cannot affect that request. Stop
+          // it first, then apply the selection at a real idle boundary.
+          const interruption = await interruptForLiveControl(ctx, "model switch");
+          if (interruption.error) {
+            sendTo(ws, error("set_model", interruption.error));
             break;
-          }
-
-          // During Plan Mode, preserve the plan but abort the in-flight provider
-          // turn so the new model can take over immediately. Pause automatic
-          // Plan continuation first, otherwise agent_settled can race us and
-          // start another turn on the old model.
-          if (wasBusy) {
-            const paused = await requestPlanMode("pause_for_model_switch", {}, 1200);
-            if (!paused.available || paused.error) {
-              sendTo(ws, error("set_model", `Could not pause Plan Mode for model switch: ${paused.error || "Plan Mode unavailable"}`));
-              break;
-            }
-            planModeState = paused;
-            ctx.abort();
-            if (!await waitForRuntimeIdle(ctx)) {
-              // Release the Plan extension's continuation lock even though the
-              // switch could not proceed.
-              await requestPlanMode("resume", {}, 2500);
-              sendTo(ws, error("set_model", "Timed out waiting for the interrupted Plan Mode turn to stop"));
-              break;
-            }
           }
 
           // pi.setModel is already session-scoped. Saving a startup default is
           // a separate explicit Pi action, so never rewrite settings.json here.
           const ok = await setModelSerially(model);
           if (!ok) {
-            if (wasBusy && planWasActive) await requestPlanMode("resume", {}, 2500);
+            if (interruption.planWasActive) await requestPlanMode("resume", {}, 2500);
             sendTo(ws, error("set_model", "No API key for this model"));
             break;
           }
 
-          let resumedPlan = false;
-          let resumeWarning = "";
-          if (wasBusy && planWasActive) {
-            // Allow abort/agent_end lifecycle handlers to finish persisting any
-            // progress before the continuation turn reads the remaining steps.
-            await new Promise((resolve) => setTimeout(resolve, 0));
-            const resumed = await requestPlanMode("resume", {}, 2500);
-            if (!resumed.available || resumed.error) {
-              resumeWarning = resumed.error || "Plan Mode unavailable";
-            } else {
-              planModeState = resumed;
-              resumedPlan = true;
-            }
-          }
+          const { resumedPlan, resumeWarning } = await resumePlanAfterLiveControl(interruption.planWasActive);
+          broadcast({ type: "context_usage", data: currentContextUsage(ctx) });
+          broadcast({ type: "work_state", data: getAuthoritativeWorkState(ctx) });
 
           // Return Pi's authoritative post-switch state rather than the
           // browser's requested catalogue object. A rare resume failure is a
@@ -3059,6 +3048,7 @@ export default function (pi: ExtensionAPI) {
           sendTo(ws, success("set_model", {
             model: ctx.model || model,
             thinkingLevel: pi.getThinkingLevel(),
+            interrupted: interruption.wasBusy,
             resumedPlan,
             resumeWarning: resumeWarning || undefined,
             planMode: planModeState,
@@ -3097,6 +3087,10 @@ export default function (pi: ExtensionAPI) {
 
         // ─── Thinking ───
         case "cycle_thinking_level": {
+          if (!ctx) {
+            sendTo(ws, error("cycle_thinking_level", "No context available"));
+            break;
+          }
           if (tokenSaverEnabled) {
             sendTo(ws, success("cycle_thinking_level", { level: "off" }));
             break;
@@ -3105,19 +3099,51 @@ export default function (pi: ExtensionAPI) {
           const current = pi.getThinkingLevel();
           const idx = levels.indexOf(current);
           const next = levels[(idx + 1) % levels.length];
+          const interruption = await interruptForLiveControl(ctx, "thinking-level switch");
+          if (interruption.error) {
+            sendTo(ws, error("cycle_thinking_level", interruption.error));
+            break;
+          }
           pi.setThinkingLevel(next as any);
-          const actual = pi.getThinkingLevel();
-          sendTo(ws, success("cycle_thinking_level", { level: actual }));
+          const { resumedPlan, resumeWarning } = await resumePlanAfterLiveControl(interruption.planWasActive);
+          broadcast({ type: "work_state", data: getAuthoritativeWorkState(ctx) });
+          sendTo(ws, success("cycle_thinking_level", {
+            level: pi.getThinkingLevel(),
+            interrupted: interruption.wasBusy,
+            resumedPlan,
+            resumeWarning: resumeWarning || undefined,
+            planMode: planModeState,
+          }));
           break;
         }
 
         case "set_thinking_level": {
+          if (!ctx) {
+            sendTo(ws, error("set_thinking_level", "No context available"));
+            break;
+          }
           if (tokenSaverEnabled) {
             sendTo(ws, success("set_thinking_level", { level: "off" }));
             break;
           }
+          // Reasoning effort is captured when the provider request starts. To
+          // make a live change honest and immediate, interrupt that request and
+          // apply the new level only after Pi has settled.
+          const interruption = await interruptForLiveControl(ctx, "thinking-level switch");
+          if (interruption.error) {
+            sendTo(ws, error("set_thinking_level", interruption.error));
+            break;
+          }
           pi.setThinkingLevel(command.level);
-          sendTo(ws, success("set_thinking_level", { level: pi.getThinkingLevel() }));
+          const { resumedPlan, resumeWarning } = await resumePlanAfterLiveControl(interruption.planWasActive);
+          broadcast({ type: "work_state", data: getAuthoritativeWorkState(ctx) });
+          sendTo(ws, success("set_thinking_level", {
+            level: pi.getThinkingLevel(),
+            interrupted: interruption.wasBusy,
+            resumedPlan,
+            resumeWarning: resumeWarning || undefined,
+            planMode: planModeState,
+          }));
           break;
         }
 
