@@ -2912,10 +2912,15 @@ export default function (pi: ExtensionAPI) {
             sendTo(ws, error("new_session", "Pi is busy; wait until the current response finishes"));
             break;
           }
-          // Acknowledge before ctx.newSession() shuts down this extension and
-          // closes the current WebSocket. The command supplies the required
-          // command-capable context without creating a user-visible message.
-          sendTo(ws, success("new_session", { switching: true }));
+          // Notify every live tab before ctx.newSession() shuts down this
+          // extension. The HTTP command uses a synthetic response socket, so a
+          // response alone cannot move the real WebSocket clients into their
+          // session-switch state.
+          const previousSessionFile = ctx.sessionManager.getSessionFile() || "";
+          broadcast({ type: "session_switch", action: "new", previousSessionFile, switching: true });
+          sendTo(ws, success("new_session", { switching: true, previousSessionFile }));
+          // The command supplies the required command-capable context without
+          // creating a user-visible message.
           pi.sendUserMessage("/tau-new", { expandPromptTemplates: true });
           break;
         }

@@ -3077,42 +3077,57 @@ sessionSearchInput.addEventListener('input', () => {
   sidebar.setSearchQuery(sessionSearchInput.value);
 });
 
+async function waitForNewSession(previousSessionFile, timeoutMs = 12000) {
+  const deadline = Date.now() + timeoutMs;
+  let delay = 120;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch('/api/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'get_state' }),
+        cache: 'no-store',
+        signal: AbortSignal.timeout(1800),
+      });
+      if (response.ok) {
+        const payload = await response.json();
+        const nextSessionFile = payload.data?.sessionFile || '';
+        if (payload.success && nextSessionFile && nextSessionFile !== previousSessionFile) {
+          handleMirrorSync({ ...payload.data, type: 'mirror_sync', entries: [] });
+          await sidebar.loadSessions({ quiet: true });
+          sidebar.setActive(nextSessionFile);
+          return true;
+        }
+      }
+    } catch {}
+    await new Promise(resolve => setTimeout(resolve, delay));
+    delay = Math.min(700, Math.round(delay * 1.45));
+  }
+  return false;
+}
+
 async function newSession() {
   if (newSessionBtn.disabled) return;
   newSessionBtn.disabled = true;
   newSessionBtn.setAttribute('aria-busy', 'true');
+  const previousSessionFile = mirrorActiveSessionFile || '';
   try {
     const result = await rpcCommand({ type: 'new_session' }, t('newSessionWorking'));
     if (!result?.success) return;
 
-    renderGeneration++;
-    historyPageState = null;
-    historyBufferedEntries = [];
-    historyBufferedLoading = false;
-    if (historyPageAbort) historyPageAbort.abort();
-    historyPageAbort = null;
-    olderHistoryRequest?.abort('session-changed');
-    olderHistoryRequest = null;
-    historyPreviewSessionFile = null;
-    resetConversationMetrics();
-    state.reset();
-    messageRenderer.clear();
-    toolCardRenderer.clear();
-    messageRenderer.renderWelcome();
-    sidebar.clearActive();
-    viewingActiveSession = true;
-    updateMirrorInputState();
-    updateCostDisplay();
-    updateTokenUsage();
-    sidebar.loadSessions({ quiet: true }).catch(() => {});
-    setTimeout(() => sidebar.loadSessions({ quiet: true }).catch(() => {}), 450);
-    setTimeout(() => sidebar.loadSessions({ quiet: true }).catch(() => {}), 1400);
-    showToast(t('newSessionOk'), 'success', 2400);
+    prepareForSessionSwitch({ action: 'new', previousSessionFile });
     if (isMobile()) {
       sidebarEl.classList.add('collapsed');
       sidebarOverlay.classList.remove('visible');
     }
-    if (!isMobile()) messageInput.focus();
+    const switched = await waitForNewSession(previousSessionFile);
+    if (switched) {
+      showToast(t('newSessionOk'), 'success', 2400);
+      if (!isMobile()) messageInput.focus();
+    } else {
+      showToast(t('newSessionSyncFail'), 'error', 5000);
+      wsClient.forceReconnect();
+    }
   } finally {
     newSessionBtn.disabled = false;
     newSessionBtn.removeAttribute('aria-busy');
@@ -4054,10 +4069,11 @@ function updateUI() {
 // WebSocket session switch handler
 // ═══════════════════════════════════════
 
-  // Update the browser immediately when Pi replaces the session. The next
-  // session_start snapshot contains the authoritative history/model/usage.
-  wsClient.addEventListener('sessionSwitch', (event) => {
-  console.log('[App] Session switching', event.detail?.sessionFile || '');
+// Update the browser immediately when Pi begins replacing the session. The
+// session_start snapshot (or the bounded state probe for a Web-created empty
+// session) supplies the authoritative new sessionFile.
+function prepareForSessionSwitch(detail = {}) {
+  console.log('[App] Session switching', detail.sessionFile || detail.action || '');
   renderGeneration++;
   historyPageState = null;
   historyBufferedEntries = [];
@@ -4076,8 +4092,13 @@ function updateUI() {
   messageRenderer.clear();
   toolCardRenderer.clear();
   messageRenderer.renderWelcome();
+  sidebar.clearActive();
   updateMirrorInputState();
   updateMirrorLiveIndicator();
+}
+
+wsClient.addEventListener('sessionSwitch', (event) => {
+  prepareForSessionSwitch(event.detail);
 });
 
 // ═══════════════════════════════════════
