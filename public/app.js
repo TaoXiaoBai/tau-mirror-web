@@ -2054,6 +2054,9 @@ function contextSourceCopy(model) {
   if (model?.contextSource === 'config') {
     return { short: t('ctxConfig'), detail: t('ctxConfigDetail') };
   }
+  if (model?.contextSource === 'runtime') {
+    return { short: t('ctxRuntime'), detail: t('ctxRuntimeDetail') };
+  }
   if (model?.contextSource === 'unknown-error') {
     return { short: t('ctxUnknown'), detail: t('ctxUnknownErr') };
   }
@@ -4397,6 +4400,12 @@ async function editModelContext(model) {
   }, reset ? t('ctxResetting') : t('ctxSaving'));
   if (!data?.success) return;
   await fetchModelInfo({ refreshProviderMetadata: true });
+  if (data.data?.activeModelRefreshed && Number(data.data?.runtimeContextWindow) > 0) {
+    contextWindowSize = Number(data.data.runtimeContextWindow);
+    contextWindowSource = 'runtime';
+    if (currentContextUsage) currentContextUsage = { ...currentContextUsage, contextWindow: contextWindowSize };
+    updateTokenUsage();
+  }
   showToast(reset ? t('ctxResetOk', { name: formatModelName(model) }) : t('ctxSaved', {
     name: formatModelName(model),
     value: formatContextSize(data.data?.contextWindow || nextWindow),

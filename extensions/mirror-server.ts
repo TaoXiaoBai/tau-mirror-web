@@ -1393,6 +1393,23 @@ export default function (pi: ExtensionAPI) {
     };
   }
 
+  function markActiveRuntimeModel(models: any[], ctx: ExtensionContext) {
+    const active = ctx.model;
+    if (!active) return models;
+    return models.map((model: any) => {
+      if (model.provider !== active.provider || normalizeModelId(model.id) !== normalizeModelId(active.id)) return model;
+      const runtimeWindow = readPositiveNumber(active.contextWindow);
+      const listedWindow = readPositiveNumber(model.contextWindow);
+      if (!runtimeWindow) return model;
+      return {
+        ...model,
+        contextWindow: runtimeWindow,
+        contextSource: "runtime",
+        configuredContextWindow: listedWindow && listedWindow !== runtimeWindow ? listedWindow : undefined,
+      };
+    });
+  }
+
   function toPiModelConfig(model: any) {
     const official = lookupOfficialModel(model.id);
     return {
@@ -2912,6 +2929,11 @@ export default function (pi: ExtensionAPI) {
             console.warn(`[Mirror] Model sync failed: ${e?.message || e}`);
             models = registryModels;
           }
+          // The active model object is what Pi actually uses for budgeting and
+          // getContextUsage(). Metadata refreshes may know a newer configured or
+          // official value, but showing that value on the selected card while
+          // Pi is still running another limit creates contradictory UI.
+          models = markActiveRuntimeModel(models, ctx);
           sendTo(ws, success("get_available_models", {
             models,
             metadataMode: force ? "provider-first" : "local-first",
@@ -3464,6 +3486,7 @@ export default function (pi: ExtensionAPI) {
           writeModelsFile(file);
           providerMetadataCache.delete(provider);
           const resolved = resolveModelContext(modelId, next, null);
+          let activeModelRefreshed = false;
           try {
             const registered = (cfg.models || []).map(toPiModelConfig);
             if (registered.length > 0) {
@@ -3472,6 +3495,15 @@ export default function (pi: ExtensionAPI) {
                 compat: defaultRelayCompat(cfg.baseUrl, cfg.api, cfg.compat),
                 models: registered,
               });
+              // Re-registering updates the registry but does not mutate the
+              // already-selected model object. Refresh it immediately when safe
+              // so a context edit affects Pi's real budget, not only the picker.
+              if (ctx && ctx.isIdle() && ctx.model?.provider === provider && normalizeModelId(ctx.model?.id) === modelId) {
+                const refreshed = (await ctx.modelRegistry.getAvailable()).find(
+                  (item: any) => item.provider === provider && normalizeModelId(item.id) === modelId,
+                );
+                if (refreshed) activeModelRefreshed = await setModelSerially(refreshed);
+              }
             }
           } catch (e: any) {
             console.warn(`[Mirror] Could not re-register ${provider} after context edit: ${e?.message || e}`);
@@ -3480,6 +3512,10 @@ export default function (pi: ExtensionAPI) {
             provider,
             modelId,
             ...resolved,
+            activeModelRefreshed,
+            runtimeContextWindow: ctx?.model?.provider === provider && normalizeModelId(ctx.model?.id) === modelId
+              ? readPositiveNumber(ctx.model?.contextWindow)
+              : undefined,
           }));
           break;
         }
