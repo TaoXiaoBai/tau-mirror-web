@@ -16,7 +16,7 @@ import * as http from "node:http";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import QRCode from "qrcode";
 import { createStaticServer } from "../lib/static-assets.mjs";
 import { createFileMetaCache, mapLimit, readSessionHead, compileSearchQuery, searchSessionFile } from "../lib/session-scan.mjs";
@@ -44,17 +44,22 @@ function loadTauSettings(): { port: number; host: string; autoStart: boolean; us
 }
 
 const TAU_SETTINGS = loadTauSettings();
+// Hub worker mode: `tau serve` runs this extension inside headless Pi
+// processes. The hub owns the public port and the login, so a worker only
+// listens on loopback and only answers requests that carry the hub's secret.
+const HUB_WORKER = process.env.TAU_HUB_WORKER === "1" && !!process.env.TAU_HUB_SECRET;
+const HUB_SECRET = HUB_WORKER ? String(process.env.TAU_HUB_SECRET) : "";
 const PORT = TAU_SETTINGS.port;
-const TAU_AUTO_START = TAU_SETTINGS.autoStart;
+const TAU_AUTO_START = HUB_WORKER || TAU_SETTINGS.autoStart;
 const AUTH_USER = TAU_SETTINGS.user;
 const AUTH_PASS = TAU_SETTINGS.pass;
 const AUTH_CONFIGURED = !!(AUTH_USER && AUTH_PASS);
-let authEnabled = AUTH_CONFIGURED && TAU_SETTINGS.authEnabled !== false;
+let authEnabled = !HUB_WORKER && AUTH_CONFIGURED && TAU_SETTINGS.authEnabled !== false;
 const REQUESTED_HOST = TAU_SETTINGS.host;
 const REQUESTED_LOOPBACK = REQUESTED_HOST === "127.0.0.1" || REQUESTED_HOST === "::1" || REQUESTED_HOST === "localhost";
 // Never make Pi unavailable because of an unsafe old setting. Fall back to
 // loopback and require a restart after credentials are configured.
-const HOST = !REQUESTED_LOOPBACK && (!AUTH_CONFIGURED || !authEnabled) ? "127.0.0.1" : REQUESTED_HOST;
+const HOST = HUB_WORKER || (!REQUESTED_LOOPBACK && (!AUTH_CONFIGURED || !authEnabled)) ? "127.0.0.1" : REQUESTED_HOST;
 // @ts-ignore — __dirname is provided by jiti at runtime
 const STATIC_DIR = process.env.TAU_STATIC_DIR || findPublicDir();
 const STATIC_ROOT = path.resolve(STATIC_DIR);
@@ -81,6 +86,12 @@ function requestHasSameOrigin(req: http.IncomingMessage): boolean {
   const host = req.headers.host;
   if (!host || /[\r\n]/.test(host)) return false;
   return origin === `http://${host}` || origin === `https://${host}`;
+}
+
+function hasHubSecret(req: http.IncomingMessage): boolean {
+  const supplied = req.headers["x-tau-hub-secret"];
+  if (typeof supplied !== "string" || supplied.length !== HUB_SECRET.length) return false;
+  return timingSafeEqual(Buffer.from(supplied), Buffer.from(HUB_SECRET));
 }
 
 function readJsonBody(req: http.IncomingMessage, limit = MAX_HTTP_BODY): Promise<any> {
@@ -439,6 +450,16 @@ function sendAuthRequired(res: http.ServerResponse) {
 }
 
 export default function (pi: ExtensionAPI) {
+  // Tau must run once per Pi process. When the hub passes this extension with
+  // -e to a Pi that also has Tau installed as a package, the second copy
+  // (a different file) stays inactive instead of fighting over the port.
+  const loadedFrom = (globalThis as any).__tauMirrorOwner as string | undefined;
+  if (loadedFrom && loadedFrom !== __filename) {
+    console.warn(`[Mirror] Tau is already active from ${loadedFrom}; skipping the copy at ${__filename}.`);
+    return;
+  }
+  (globalThis as any).__tauMirrorOwner = __filename;
+
   try {
     const file = readModelsFile();
     if (migrateRelayProtocols(file)) writeModelsFile(file);
@@ -2813,6 +2834,35 @@ export default function (pi: ExtensionAPI) {
     };
   }
 
+  // Slash commands available in this session (extension commands, skills
+  // and prompt templates). Tau's own plumbing commands are not offered.
+  const INTERNAL_COMMANDS = new Set(["tau-new", "tau-resume", "tau-reload-models"]);
+
+  function listSlashCommands(): Array<{ name: string; description: string; source: string }> {
+    try {
+      return pi.getCommands()
+        .filter((item: any) => item?.name && !INTERNAL_COMMANDS.has(item.name))
+        .map((item: any) => ({
+          name: String(item.name),
+          description: String(item.description || ""),
+          source: String(item.source || ""),
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return [];
+    }
+  }
+
+  function slashCommandName(text: string): string | null {
+    const match = /^\/([^\s/]+)/.exec(String(text || "").trimStart());
+    if (!match) return null;
+    try {
+      return pi.getCommands().some((item: any) => item?.name === match[1]) ? match[1] : null;
+    } catch {
+      return null;
+    }
+  }
+
   // ═══════════════════════════════════════
   // Handle commands from browser clients
   // ═══════════════════════════════════════
@@ -2905,10 +2955,16 @@ export default function (pi: ExtensionAPI) {
             queuedAt: Date.now(),
           };
           const content = buildPromptContent(prompt);
+          // "/name …" for a registered extension command, skill or prompt
+          // template runs that command, as it does in the Pi terminal,
+          // instead of being sent to the model as plain text.
+          const asCommand = !prompt.images?.length && slashCommandName(prompt.message) !== null;
           try {
             if (!ctx.isIdle()) {
               const behavior = command.streamingBehavior === "followUp" ? "followUp" : "steer";
-              pi.sendUserMessage(content as any, { deliverAs: behavior });
+              pi.sendUserMessage(asCommand ? prompt.message : content as any, { deliverAs: behavior, ...(asCommand ? { expandPromptTemplates: true } : {}) });
+            } else if (asCommand) {
+              pi.sendUserMessage(prompt.message, { expandPromptTemplates: true });
             } else {
               pi.sendUserMessage(content as any);
             }
@@ -2925,6 +2981,11 @@ export default function (pi: ExtensionAPI) {
               sendTo(ws, error("prompt", message));
             }
           }
+          break;
+        }
+
+        case "get_commands": {
+          sendTo(ws, success("get_commands", { commands: listSlashCommands() }));
           break;
         }
 
@@ -3434,6 +3495,10 @@ export default function (pi: ExtensionAPI) {
         }
 
         case "set_auth": {
+          if (HUB_WORKER) {
+            sendTo(ws, error("set_auth", "Access is managed by the Tau hub"));
+            break;
+          }
           if (!AUTH_CONFIGURED) {
             sendTo(ws, error("set_auth", "No credentials configured. Set tau.user and tau.pass in settings.json"));
             break;
@@ -3681,6 +3746,13 @@ export default function (pi: ExtensionAPI) {
     setSecurityHeaders(res);
     let urlPath = req.url || "/";
 
+    // A hub worker is reachable only through the hub.
+    if (HUB_WORKER && !hasHubSecret(req)) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "This session is served through the Tau hub" }));
+      return;
+    }
+
     // Auth gate — exempt /api/health for monitoring
     if (authEnabled && urlPath !== "/api/health" && !checkBasicAuth(req)) {
       sendAuthRequired(res);
@@ -3766,7 +3838,19 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
 
     if (urlPath === "/api/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ status: "ok", mode: "mirror", mirrorUrl, tailscaleUrl: tailscaleUrl || undefined, platform: process.platform }));
+      const health: Record<string, any> = { status: "ok", mode: "mirror", mirrorUrl, tailscaleUrl: tailscaleUrl || undefined, platform: process.platform };
+      // Session details are for the hub dashboard and for callers that are
+      // already allowed to use this API; an anonymous probe gets status only.
+      if (HUB_WORKER || !authEnabled || checkBasicAuth(req)) {
+        health.hubWorker = HUB_WORKER;
+        health.sessionFile = latestCtx?.sessionManager.getSessionFile() || null;
+        health.sessionName = (runtimeActive ? pi.getSessionName() : null) || null;
+        health.cwd = workspaceRoot();
+        health.isStreaming = compactionState.active || (!!latestCtx && !latestCtx.isIdle());
+        health.workState = getAuthoritativeWorkState(latestCtx);
+        health.clients = clients.size;
+      }
+      res.end(JSON.stringify(health));
       return;
     }
 
@@ -4561,6 +4645,11 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
         socket.destroy();
         return;
       }
+      if (HUB_WORKER && !hasHubSecret(request)) {
+        socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
       if (authEnabled && !checkBasicAuth(request)) {
         socket.write("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Tau\"\r\n\r\n");
         socket.destroy();
@@ -4818,6 +4907,7 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     if (pendingDeltaTimer) clearTimeout(pendingDeltaTimer);
     pendingDeltaTimer = null;
     pendingDelta = null;
+    if ((globalThis as any).__tauMirrorOwner === __filename) delete (globalThis as any).__tauMirrorOwner;
     persistSessionNameCache();
     sessionMetaCache.flush();
     stopServer();

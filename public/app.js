@@ -3021,6 +3021,8 @@ sidebarOverlay.addEventListener('click', () => {
 
 const newSessionBtn = document.getElementById('new-session-btn');
 newSessionBtn.addEventListener('click', newSession);
+const hubHomeBtn = document.getElementById('hub-home-btn');
+if (hubHomeBtn && IN_HUB) hubHomeBtn.hidden = false;
 
 refreshSessionsBtn.addEventListener('click', () => {
   if (isMobile()) {
@@ -3107,12 +3109,39 @@ async function waitForNewSession(previousSessionFile, timeoutMs = 12000) {
   return false;
 }
 
+// Behind the hub every session is its own Pi process: starting or resuming
+// one opens it next to the current session instead of replacing it.
+async function hubOpenSession(payload) {
+  const res = await fetch('/hub/workers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  let data = null;
+  try { data = await res.json(); } catch {}
+  if (!res.ok || !data?.url) throw new Error(data?.error || `HTTP ${res.status}`);
+  window.location.assign(data.url);
+}
+
+function currentHubPort() {
+  return Number(BASE.split('/').pop()) || 0;
+}
+
 async function newSession() {
   if (newSessionBtn.disabled) return;
   newSessionBtn.disabled = true;
   newSessionBtn.setAttribute('aria-busy', 'true');
   const previousSessionFile = mirrorActiveSessionFile || '';
   try {
+    if (IN_HUB) {
+      showToast(t('newSessionWorking'), 'info', 4000);
+      try {
+        await hubOpenSession({ like: currentHubPort() });
+      } catch (error) {
+        showToast(`${t('hubStartFailed')}: ${error.message}`, 'error', 5000);
+      }
+      return;
+    }
     const result = await rpcCommand({ type: 'new_session' }, t('newSessionWorking'));
     if (!result?.success) return;
 
@@ -3207,19 +3236,18 @@ async function switchSession(sessionFile, session = null, project = null) {
     // A running session will immediately provide its mirror snapshot. Do not
     // parse the history file first and then throw that DOM away on mirror_sync.
     if (isMirrorMode && sessionFile) {
-      const currentPort = Number(new URL(wsClient.url).port || location.port || 0);
+      const currentPort = IN_HUB ? currentHubPort() : Number(new URL(wsClient.url).port || location.port || 0);
       const otherInstance = liveInstances.find((item) =>
         item.sessionFile === sessionFile && Number(item.port) !== currentPort
       );
       if (otherInstance) {
-        const protocol = document.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        wsClient.disconnect();
-        wsClient.url = `${protocol}//${location.hostname}:${otherInstance.port}/ws`;
-        wsClient.forceReconnect();
-        mirrorActiveSessionFile = sessionFile;
-        historyPreviewSessionFile = null;
-        viewingActiveSession = true;
-        updateMirrorInputState();
+        // The session runs in another Pi process. Open that process's own
+        // page: through the hub when there is one, otherwise on its port.
+        // (Re-pointing only the WebSocket left every API call on the old
+        // instance and was refused by the other instance's origin check.)
+        window.location.assign(IN_HUB
+          ? `/w/${otherInstance.port}/`
+          : `${location.protocol}//${location.hostname}:${otherInstance.port}/`);
         return;
       }
       if (sessionFile === mirrorActiveSessionFile) {
@@ -3598,6 +3626,18 @@ historyResumeBtn?.addEventListener('click', async () => {
   historyResumeBtn.disabled = true;
   historyResumeBtn.setAttribute('aria-busy', 'true');
   historyResumeBtn.textContent = '正在恢复…';
+
+  if (IN_HUB) {
+    try {
+      await hubOpenSession({ sessionFile });
+    } catch (error) {
+      showToast(`${t('hubStartFailed')}: ${error.message}`, 'error', 5000);
+      historyResumeBtn.disabled = false;
+      historyResumeBtn.removeAttribute('aria-busy');
+      historyResumeBtn.textContent = '继续对话';
+    }
+    return;
+  }
 
   const result = await rpcCommand(
     { type: 'resume_session', sessionFile },

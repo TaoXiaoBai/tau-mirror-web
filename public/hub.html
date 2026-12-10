@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Tau · Sessions</title>
+  <link rel="icon" type="image/png" href="/icons/tau-192.png">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <meta name="theme-color" content="#f5f3ef">
+  <script>
+    // Same theme + language bootstrap as the main UI, before first paint.
+    (function(){
+      var v=['night','dawn','midnight','clean','terracotta','sage'];
+      var dark=['night','dawn','midnight'];
+      var light=['clean','terracotta','sage'];
+      var saved=localStorage.getItem('tau-theme');
+      if(saved==='dark')saved='night';if(saved==='light')saved='terracotta';
+      var mode=localStorage.getItem('tau-appearance-mode')||(saved?'manual':'system');
+      var d=localStorage.getItem('tau-theme-dark');
+      var l=localStorage.getItem('tau-theme-light');
+      if(dark.indexOf(d)===-1)d='night';if(light.indexOf(l)===-1)l='terracotta';
+      var wantsDark=mode==='dark'||(mode==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme:dark)').matches)||(mode==='time'&&(new Date().getHours()>=19||new Date().getHours()<7));
+      var t=mode==='manual'&&v.indexOf(saved)!==-1?saved:(mode==='light'?l:(wantsDark?d:l));
+      document.documentElement.setAttribute('data-theme',t);
+      var pref=localStorage.getItem('tau-lang');
+      var zh=false;
+      if(pref==='zh')zh=true;
+      else if(pref!=='en'){
+        var langs=[].concat(navigator.languages||[],[navigator.language,navigator.userLanguage]).filter(Boolean);
+        zh=langs.some(function(l){return String(l).toLowerCase().indexOf('zh')===0;});
+      }
+      document.documentElement.lang=zh?'zh-CN':'en';
+    })();
+  </script>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/tau2.css">
+</head>
+<body class="hub-page">
+  <main class="hub">
+    <header class="hub-header">
+      <img src="/icons/tau-192.png" alt="" class="hub-logo" width="36" height="36">
+      <div>
+        <h1 data-i18n="hubTitle">Sessions</h1>
+        <p data-i18n="hubSubtitle">Pi sessions that keep running on this machine, with or without a browser attached.</p>
+      </div>
+    </header>
+
+    <div class="hub-notice hidden" id="hub-notice" role="status"></div>
+
+    <section class="hub-section" aria-labelledby="hub-running-title">
+      <h2 id="hub-running-title" data-i18n="hubRunning">Running</h2>
+      <div class="hub-list" id="hub-running" aria-live="polite"></div>
+    </section>
+
+    <section class="hub-section" aria-labelledby="hub-new-title">
+      <h2 id="hub-new-title" data-i18n="hubNew">New session</h2>
+      <form class="hub-new" id="hub-new-form" autocomplete="off">
+        <input type="text" id="hub-folder" spellcheck="false" data-i18n-placeholder="hubFolderPlaceholder" data-i18n-aria="hubFolderPlaceholder" placeholder="Project folder, e.g. ~/code/my-app">
+        <button type="button" class="hub-btn" id="hub-browse" data-i18n="hubBrowse">Browse</button>
+        <button type="submit" class="hub-btn primary" id="hub-start" data-i18n="hubStart">Start</button>
+      </form>
+      <div class="hub-browser hidden" id="hub-browser"></div>
+      <div class="hub-chips" id="hub-recent" aria-label="Recent folders" data-i18n-aria="hubRecentFolders"></div>
+    </section>
+
+    <section class="hub-section" aria-labelledby="hub-history-title">
+      <div class="hub-section-head">
+        <h2 id="hub-history-title" data-i18n="hubHistory">History</h2>
+        <input type="search" id="hub-filter" class="hub-filter" data-i18n-placeholder="hubFilter" data-i18n-aria="hubFilter" placeholder="Filter by name or folder">
+      </div>
+      <div id="hub-history"></div>
+    </section>
+  </main>
+  <script type="module" src="/hub.js"></script>
+</body>
+</html>
