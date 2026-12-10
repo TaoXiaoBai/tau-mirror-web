@@ -60,6 +60,9 @@
   <link rel="modulepreload" href="file-browser.js">
   <link rel="modulepreload" href="launcher.js">
   <link rel="modulepreload" href="i18n.js">
+  <link rel="modulepreload" href="highlight.js">
+  <link rel="modulepreload" href="autocomplete.js">
+  <link rel="modulepreload" href="notifications.js">
 </head>
 <body>
   <div class="app-layout">
@@ -293,6 +296,10 @@
           <div class="settings-row" id="setting-auto-compact">
             <span class="settings-label" data-i18n="autoCompact">Auto-compact when context is almost full</span>
             <button class="settings-toggle" id="toggle-auto-compact"></button>
+          </div>
+          <div class="settings-row" id="setting-notify">
+            <span class="settings-label" data-i18n="notifyDone">Notify me when Pi finishes</span>
+            <button class="settings-toggle" id="toggle-notify" role="switch" aria-checked="false" data-i18n-aria="notifyDone" aria-label="Notify me when Pi finishes"></button>
           </div>
           <div class="settings-row">
             <span class="settings-label" data-i18n="tokenSaver">Save tokens</span>

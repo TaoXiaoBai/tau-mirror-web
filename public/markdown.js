@@ -108,7 +108,7 @@ export function renderMarkdown(text) {
       const langLabel = block.lang || 'code';
       html += `<div class="code-block-wrapper">`;
       html += `<div class="code-block-header"><span>${escapeHtml(langLabel)}</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>`;
-      html += `<pre><code>${escapeHtml(block.code)}</code></pre></div>`;
+      html += `<pre><code${block.lang ? ` data-lang="${escapeHtml(block.lang)}"` : ''}>${escapeHtml(block.code)}</code></pre></div>`;
       continue;
     }
 

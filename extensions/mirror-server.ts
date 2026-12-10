@@ -2836,7 +2836,7 @@ export default function (pi: ExtensionAPI) {
 
   // Slash commands available in this session (extension commands, skills
   // and prompt templates). Tau's own plumbing commands are not offered.
-  const INTERNAL_COMMANDS = new Set(["tau-new", "tau-resume", "tau-reload-models"]);
+  const INTERNAL_COMMANDS = new Set(["tau-new", "tau-resume", "tau-reload-models", "tau", "taustart", "taustop", "qr"]);
 
   function listSlashCommands(): Array<{ name: string; description: string; source: string }> {
     try {
@@ -3987,6 +3987,15 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       return;
     }
 
+    // File finder for @-mentions in the composer
+    if (urlPath.startsWith("/api/files/find") && req.method === "GET") {
+      const findUrl = new URL(`http://localhost${req.url}`);
+      const result = await findWorkspaceFiles(String(findUrl.searchParams.get("q") || "").slice(0, 200));
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(result));
+      return;
+    }
+
     // File browser: list directory
     if (urlPath === "/api/files" || urlPath.startsWith("/api/files?")) {
       if (req.method !== "GET") { res.writeHead(405); res.end(); return; }
@@ -4495,6 +4504,63 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     "venv", ".venv", "env", ".env.local",
     ".pi", "coverage", ".nyc_output", ".parcel-cache",
   ]);
+
+  // ── Workspace file finder (@-mentions) ────────────────────────────────
+  // One bounded walk of the workspace, reused for a few seconds so typing a
+  // query does not rescan the tree on every keystroke.
+  const FILE_INDEX_TTL_MS = 15000;
+  const FILE_INDEX_MAX = 20000;
+  let fileIndexCache: { root: string; at: number; files: string[]; truncated: boolean } | null = null;
+  let fileIndexPending: Promise<{ files: string[]; truncated: boolean }> | null = null;
+
+  async function buildFileIndex(root: string): Promise<{ files: string[]; truncated: boolean }> {
+    const files: string[] = [];
+    let truncated = false;
+    const queue: Array<{ dir: string; rel: string; depth: number }> = [{ dir: root, rel: "", depth: 0 }];
+    while (queue.length > 0) {
+      const { dir, rel, depth } = queue.shift()!;
+      let entries: fs.Dirent[];
+      try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { continue; }
+      for (const entry of entries) {
+        if (IGNORED_NAMES.has(entry.name)) continue;
+        const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          if (depth < 12 && !entry.name.startsWith(".")) queue.push({ dir: path.join(dir, entry.name), rel: childRel, depth: depth + 1 });
+        } else if (entry.isFile()) {
+          files.push(childRel);
+          if (files.length >= FILE_INDEX_MAX) { truncated = true; queue.length = 0; break; }
+        }
+      }
+    }
+    return { files, truncated };
+  }
+
+  async function findWorkspaceFiles(query: string, limit = 30): Promise<{ files: string[]; truncated: boolean }> {
+    const root = workspaceRoot();
+    const now = Date.now();
+    if (!fileIndexCache || fileIndexCache.root !== root || now - fileIndexCache.at > FILE_INDEX_TTL_MS) {
+      if (!fileIndexPending) {
+        fileIndexPending = buildFileIndex(root).finally(() => { fileIndexPending = null; });
+      }
+      const built = await fileIndexPending;
+      fileIndexCache = { root, at: Date.now(), files: built.files, truncated: built.truncated };
+    }
+    const needle = query.toLowerCase();
+    const scored: Array<{ file: string; score: number }> = [];
+    for (const file of fileIndexCache.files) {
+      const lower = file.toLowerCase();
+      const base = lower.slice(lower.lastIndexOf("/") + 1);
+      let score: number;
+      if (!needle) score = 3;
+      else if (base.startsWith(needle)) score = 0;
+      else if (base.includes(needle)) score = 1;
+      else if (lower.includes(needle)) score = 2;
+      else continue;
+      scored.push({ file, score });
+    }
+    scored.sort((a, b) => a.score - b.score || a.file.length - b.file.length || a.file.localeCompare(b.file));
+    return { files: scored.slice(0, limit).map((item) => item.file), truncated: fileIndexCache.truncated };
+  }
 
   function serveFileList(res: http.ServerResponse, dirPath: string) {
     try {

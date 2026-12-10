@@ -327,3 +327,122 @@ body.hub-page {
 /* Link from a session back to the hub dashboard */
 #hub-home-btn { text-decoration: none; }
 #hub-home-btn[hidden] { display: none; }
+
+/* ── Syntax highlighting (highlight.js token classes) ─────────────────── */
+:root {
+  --hl-keyword: #8a3ea8;
+  --hl-string: #256d2a;
+  --hl-number: #9c4310;
+  --hl-comment: #6b6a64;
+  --hl-function: #1f5fa8;
+  --hl-type: #0f6e75;
+  --hl-attr: #7a4a12;
+  --hl-meta: #5257a8;
+  --hl-add-bg: rgba(46, 160, 67, 0.16);
+  --hl-del-bg: rgba(218, 54, 51, 0.14);
+}
+:root[data-theme="night"],
+:root[data-theme="dawn"],
+:root[data-theme="midnight"] {
+  --hl-keyword: #cda5f7;
+  --hl-string: #a3d79e;
+  --hl-number: #f2ab7a;
+  --hl-comment: #9a9a94;
+  --hl-function: #8dbdf7;
+  --hl-type: #74d3d9;
+  --hl-attr: #e6c583;
+  --hl-meta: #b0b7f3;
+  --hl-add-bg: rgba(63, 185, 80, 0.20);
+  --hl-del-bg: rgba(248, 81, 73, 0.20);
+}
+code.hljs { background: transparent; }
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-doctag { color: var(--hl-keyword); }
+.hljs-string,
+.hljs-regexp,
+.hljs-char.escape_,
+.hljs-template-tag,
+.hljs-addition { color: var(--hl-string); }
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-link,
+.hljs-deletion { color: var(--hl-number); }
+.hljs-comment,
+.hljs-quote { color: var(--hl-comment); font-style: italic; }
+.hljs-title,
+.hljs-title.function_,
+.hljs-section,
+.hljs-selector-id { color: var(--hl-function); }
+.hljs-type,
+.hljs-built_in,
+.hljs-title.class_,
+.hljs-selector-class,
+.hljs-name { color: var(--hl-type); }
+.hljs-attr,
+.hljs-attribute,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-property,
+.hljs-selector-attr,
+.hljs-selector-pseudo { color: var(--hl-attr); }
+.hljs-meta,
+.hljs-tag,
+.hljs-params { color: var(--hl-meta); }
+.hljs-params { color: inherit; }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 600; }
+.hljs-addition { background: var(--hl-add-bg); }
+.hljs-deletion { background: var(--hl-del-bg); }
+
+/* ── Composer autocomplete (/commands, @files) ────────────────────────── */
+.composer-autocomplete {
+  position: fixed;
+  z-index: 1200;
+  box-sizing: border-box;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--border-hover);
+  border-radius: var(--radius-md);
+  background: var(--bg-solid);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+}
+.composer-autocomplete.hidden { display: none; }
+.composer-ac-heading {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+.composer-ac-item {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.composer-ac-item.active { background: var(--bg-glass-active); }
+.composer-ac-item:hover { background: var(--bg-glass-hover); }
+.composer-ac-label {
+  flex-shrink: 0;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+.composer-ac-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}

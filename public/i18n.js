@@ -450,6 +450,16 @@ const en = {
   hubShowMore: "Show {n} more",
   hubAllSessions: "All sessions",
   hubLive: "Live",
+  acCommands: "Commands",
+  acFiles: "Files",
+  notifyDone: "Notify me when Pi finishes",
+  notifyOn: "Notifications on",
+  notifyOff: "Notifications off",
+  notifyBlocked: "Notifications are blocked in this browser. Allow them for this site first.",
+  notifyNeedsSecure: "Notifications need HTTPS or localhost. The tab title still marks finished work.",
+  notifyFinishedTitle: "Pi finished",
+  notifyErrorTitle: "Pi stopped with an error",
+  notifyDialogTitle: "Pi is waiting for your answer",
 };
 
 const zh = {
@@ -897,6 +907,16 @@ const zh = {
   hubShowMore: "再显示 {n} 个",
   hubAllSessions: "全部会话",
   hubLive: "运行中",
+  acCommands: "命令",
+  acFiles: "文件",
+  notifyDone: "Pi 完成时通知我",
+  notifyOn: "已开启完成通知",
+  notifyOff: "已关闭完成通知",
+  notifyBlocked: "浏览器已拦截通知，请先在站点设置中允许。",
+  notifyNeedsSecure: "系统通知需要 HTTPS 或 localhost；标签页标题仍会标记完成。",
+  notifyFinishedTitle: "Pi 已完成",
+  notifyErrorTitle: "Pi 出错停止",
+  notifyDialogTitle: "Pi 在等待你的回应",
 };
 
 const DICTS = { en, zh };

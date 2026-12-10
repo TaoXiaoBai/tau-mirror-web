@@ -3,6 +3,9 @@
  */
 
 import { withBase, BASE, IN_HUB, wsUrl as buildWsUrl } from './base.js';
+import { watchCodeBlocks } from './highlight.js';
+import { attachComposerAutocomplete } from './autocomplete.js';
+import { announce, notificationsEnabled, notificationsSupported, setNotificationsEnabled } from './notifications.js';
 import { WebSocketClient } from './websocket-client.js';
 import { StateManager } from './state.js';
 import { MessageRenderer } from './message-renderer.js';
@@ -29,6 +32,7 @@ const state = new StateManager();
 const messageRenderer = new MessageRenderer(document.getElementById('messages'));
 const toolCardRenderer = new ToolCardRenderer(document.getElementById('messages'));
 toolCardRenderer.setScrollCallback(() => messageRenderer.scrollToBottom());
+watchCodeBlocks(document.getElementById('messages'));
 const dialogContainerEl = document.getElementById('dialog-container');
 const dialogHandler = new DialogHandler(dialogContainerEl, wsClient, {
   onLayoutChange: () => scheduleObstructionLayoutUpdate(),
@@ -1102,6 +1106,14 @@ function handleAgentStart() {
 function handleAgentEnd(event) {
   const msgs = event?.messages || [];
   const last = [...msgs].reverse().find(m => m.role === 'assistant');
+  if (last && last.stopReason !== 'aborted') {
+    const failed = last.stopReason === 'error';
+    announce({
+      title: t(failed ? 'notifyErrorTitle' : 'notifyFinishedTitle'),
+      body: failed ? String(last.errorMessage || '') : getMessageText(last).replace(/\s+/g, ' ').trim(),
+      tag: 'tau-finished',
+    });
+  }
   // message_end should arrive first, but agent_end is a final safety net after
   // reconnects or extension event loss.
   if (currentStreamingElement && last) handleMessageEnd(last);
@@ -1426,6 +1438,9 @@ function requestInlineDialog(method, options = {}) {
 }
 
 function handleExtensionUIRequest(event) {
+  if (event.method !== 'notify') {
+    announce({ title: t('notifyDialogTitle'), body: String(event.title || event.message || ''), tag: 'tau-dialog' });
+  }
   switch (event.method) {
     case 'select':
       dialogHandler.showSelect(event);
@@ -1470,6 +1485,10 @@ chatForm.addEventListener('submit', (e) => {
   e.preventDefault();
   sendMessage();
 });
+
+// "/" commands and "@" file mentions. Registered before the Enter handler so
+// an open suggestion list takes the key.
+const composerAutocomplete = attachComposerAutocomplete(messageInput, { anchor: chatForm });
 
 messageInput.addEventListener('keydown', (e) => {
   // Enter sends, Shift+Enter inserts newline
@@ -4398,6 +4417,31 @@ async function toggleTokenSaver() {
 
 tokenSaverBtn?.addEventListener('click', toggleTokenSaver);
 tokenSaverHeaderBtn?.addEventListener('click', toggleTokenSaver);
+
+// Completion notifications toggle (per browser)
+const toggleNotify = document.getElementById('toggle-notify');
+function syncNotifyToggle() {
+  if (!toggleNotify) return;
+  const on = notificationsEnabled();
+  toggleNotify.classList.toggle('on', on);
+  toggleNotify.setAttribute('aria-checked', on ? 'true' : 'false');
+}
+syncNotifyToggle();
+toggleNotify?.addEventListener('click', async () => {
+  if (notificationsEnabled()) {
+    await setNotificationsEnabled(false);
+    syncNotifyToggle();
+    showToast(t('notifyOff'), 'success', 2000);
+    return;
+  }
+  if (!notificationsSupported()) {
+    showToast(t('notifyNeedsSecure'), 'info', 5000);
+    return;
+  }
+  const granted = await setNotificationsEnabled(true);
+  syncNotifyToggle();
+  showToast(t(granted ? 'notifyOn' : 'notifyBlocked'), granted ? 'success' : 'error', granted ? 2000 : 5000);
+});
 
 // Auto-compaction toggle
 toggleAutoCompact.addEventListener('click', async () => {
