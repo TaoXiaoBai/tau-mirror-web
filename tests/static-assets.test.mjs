@@ -33,8 +33,10 @@ async function withServer(run) {
   try {
     await run(server.address().port, { root, big });
   } finally {
-    server.close();
-    fs.rmSync(root, { recursive: true, force: true });
+    // Windows keeps a directory busy until its open handles are released.
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 

@@ -40,7 +40,7 @@ test("meta cache validates by size and mtime and survives a restart", () => {
 
   fs.writeFileSync(file, "one\ntwo\n");
   assert.equal(reloaded.get(file, fs.statSync(file)), undefined);
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test("meta cache prunes the oldest entries", () => {
@@ -79,7 +79,7 @@ test("readSessionHead returns header, first user message and name", async () => 
   assert.equal(head.sessionName, "Named");
   assert.equal(head.userMessageCount, 1);
   assert.equal(head.lineCount, 4);
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test("search finds matches case-insensitively with snippets", async () => {
@@ -93,7 +93,7 @@ test("search finds matches case-insensitively with snippets", async () => {
   assert.match(hit.matches[1].snippet, /websocket buffer/);
   assert.equal(await searchSessionFile(file, compileSearchQuery("no-such-term")), null);
   assert.equal(await searchSessionFile(file, compileSearchQuery("")), null);
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test("search handles CJK, quotes and newlines in the query", async () => {
@@ -103,7 +103,7 @@ test("search handles CJK, quotes and newlines in the query", async () => {
   assert.ok(await searchSessionFile(file, compileSearchQuery('"会话列表"')));
   assert.ok(await searchSessionFile(file, compileSearchQuery("性能\n第二行")));
   assert.equal(await searchSessionFile(file, compileSearchQuery("不存在的词")), null);
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test("cased non-ASCII queries skip the byte prefilter but still match", async () => {
@@ -113,7 +113,7 @@ test("cased non-ASCII queries skip the byte prefilter but still match", async ()
   assert.equal(compiled.byteScan, null);
   const hit = await searchSessionFile(file, compiled);
   assert.equal(hit.matches.length, 1);
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test("text that only appears outside message text is not a hit", async () => {
@@ -121,7 +121,7 @@ test("text that only appears outside message text is not a hit", async () => {
   const file = writeSession(dir, "meta", [["user", "plain question"]], [{ type: "custom", note: "hidden-marker" }]);
   assert.equal(await fileMayMatch(file, compileSearchQuery("hidden-marker")), true);
   assert.equal(await searchSessionFile(file, compileSearchQuery("hidden-marker")), null);
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 test("the byte prefilter sees matches that straddle read chunks", async () => {
@@ -133,5 +133,5 @@ test("the byte prefilter sees matches that straddle read chunks", async () => {
   fs.writeFileSync(file, `${head}${needle}${"b".repeat(5000)}\n`);
   assert.equal(await fileMayMatch(file, compileSearchQuery(needle)), true);
   assert.equal(await fileMayMatch(file, compileSearchQuery("absent-needle")), false);
-  fs.rmSync(dir, { recursive: true, force: true });
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });

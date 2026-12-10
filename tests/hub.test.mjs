@@ -79,7 +79,7 @@ async function withHub(options, run) {
     if (saved.USERPROFILE === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = saved.USERPROFILE;
     if (saved.agent !== undefined) process.env.PI_CODING_AGENT_DIR = saved.agent;
     if (saved.sess !== undefined) process.env.PI_CODING_AGENT_SESSION_DIR = saved.sess;
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
 
