@@ -3987,6 +3987,20 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       return;
     }
 
+    // Git: changed files and per-file diff for the Changes panel
+    if (urlPath === "/api/git/status" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(await gitStatus()));
+      return;
+    }
+    if (urlPath.startsWith("/api/git/diff?") && req.method === "GET") {
+      const diffUrl = new URL(`http://localhost${req.url}`);
+      const result = await gitDiff(diffUrl.searchParams.get("path") || "");
+      res.writeHead(result ? 200 : 404, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(result || { error: "No diff for that path" }));
+      return;
+    }
+
     // File finder for @-mentions in the composer
     if (urlPath.startsWith("/api/files/find") && req.method === "GET") {
       const findUrl = new URL(`http://localhost${req.url}`);
@@ -4504,6 +4518,98 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     "venv", ".venv", "env", ".env.local",
     ".pi", "coverage", ".nyc_output", ".parcel-cache",
   ]);
+
+  // ── Git status and diff (Changes panel) ───────────────────────────────
+  // Read-only: only `status`, `rev-parse` and `diff` are ever invoked, with
+  // an argument vector (no shell) and `--` before any path.
+  function runGit(args: string[], cwd: string, maxBuffer = 4 * 1024 * 1024, okCodes: number[] = [0]): Promise<{ ok: boolean; stdout: string; truncated: boolean }> {
+    return new Promise((resolve) => {
+      const { execFile } = require("node:child_process");
+      execFile("git", args, {
+        cwd,
+        timeout: 8000,
+        maxBuffer,
+        windowsHide: true,
+        encoding: "utf8",
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
+      }, (error: any, stdout: string) => {
+        const truncated = error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+        const code = error ? (typeof error.code === "number" ? error.code : -1) : 0;
+        resolve({ ok: truncated || okCodes.includes(code), stdout: String(stdout || ""), truncated });
+      });
+    });
+  }
+
+  async function gitTopLevel(): Promise<string | null> {
+    const result = await runGit(["rev-parse", "--show-toplevel"], workspaceRoot());
+    const top = result.stdout.trim();
+    return result.ok && top ? path.resolve(top) : null;
+  }
+
+  async function gitStatus() {
+    const top = await gitTopLevel();
+    if (!top) return { repo: false };
+    const result = await runGit(["status", "--porcelain=v1", "-b", "-z"], top);
+    if (!result.ok) return { repo: false };
+    const tokens = result.stdout.split("\0");
+    let branch = "";
+    let upstream = "";
+    let ahead = 0;
+    let behind = 0;
+    const files: Array<{ path: string; origPath?: string; index: string; worktree: string }> = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (!token) continue;
+      if (token.startsWith("## ")) {
+        const head = token.slice(3);
+        const match = /^(?:No commits yet on )?(.+?)(?:\.\.\.(\S+))?(?: \[(.+)\])?$/.exec(head);
+        branch = match?.[1] || head;
+        upstream = match?.[2] || "";
+        ahead = Number(/ahead (\d+)/.exec(match?.[3] || "")?.[1] || 0);
+        behind = Number(/behind (\d+)/.exec(match?.[3] || "")?.[1] || 0);
+        continue;
+      }
+      const index = token[0];
+      const worktree = token[1];
+      const file: { path: string; origPath?: string; index: string; worktree: string } = { path: token.slice(3), index, worktree };
+      // Renames and copies carry the original path as the next field.
+      if (index === "R" || index === "C" || worktree === "R" || worktree === "C") file.origPath = tokens[++i];
+      files.push(file);
+      if (files.length >= 2000) break;
+    }
+    return { repo: true, root: top, branch, upstream, ahead, behind, files, truncated: files.length >= 2000 };
+  }
+
+  async function gitDiff(relPath: string) {
+    const top = await gitTopLevel();
+    if (!top) return null;
+    const normalized = String(relPath || "").replace(/\\/g, "/");
+    if (!normalized || path.isAbsolute(normalized) || normalized.split("/").includes("..")) return null;
+    const absolute = path.resolve(top, normalized);
+    const relative = path.relative(top, absolute);
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return null;
+    const MAX_DIFF = 600 * 1024;
+    const common = ["--no-color", "--no-ext-diff", "-M"];
+
+    const tracked = await runGit(["ls-files", "--error-unmatch", "--", normalized], top);
+    if (!tracked.ok) {
+      // Untracked: show the whole file as added.
+      let stat: fs.Stats;
+      try { stat = await fs.promises.stat(absolute); } catch { return null; }
+      if (!stat.isFile()) return { path: normalized, diff: "", note: "directory" };
+      // `git diff --no-index` exits 1 when the files differ; that is a result.
+      const result = await runGit(["diff", ...common, "--no-index", "--", process.platform === "win32" ? "NUL" : "/dev/null", normalized], top, MAX_DIFF, [0, 1]);
+      return { path: normalized, diff: result.stdout.slice(0, MAX_DIFF), truncated: result.truncated || result.stdout.length > MAX_DIFF, untracked: true };
+    }
+    // Staged and unstaged changes together, relative to the last commit.
+    let result = await runGit(["diff", ...common, "HEAD", "--", normalized], top, MAX_DIFF);
+    if (!result.ok || !result.stdout) {
+      // No commits yet: everything staged is new.
+      const staged = await runGit(["diff", ...common, "--cached", "--", normalized], top, MAX_DIFF);
+      if (staged.ok && staged.stdout) result = staged;
+    }
+    return { path: normalized, diff: result.stdout.slice(0, MAX_DIFF), truncated: result.truncated || result.stdout.length > MAX_DIFF };
+  }
 
   // ── Workspace file finder (@-mentions) ────────────────────────────────
   // One bounded walk of the workspace, reused for a few seconds so typing a

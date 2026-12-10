@@ -5,6 +5,7 @@
 import { withBase, BASE, IN_HUB, wsUrl as buildWsUrl } from './base.js';
 import { watchCodeBlocks } from './highlight.js';
 import { attachComposerAutocomplete } from './autocomplete.js';
+import { createGitPanel } from './git-panel.js';
 import { announce, notificationsEnabled, notificationsSupported, setNotificationsEnabled } from './notifications.js';
 import { WebSocketClient } from './websocket-client.js';
 import { StateManager } from './state.js';
@@ -401,6 +402,14 @@ function showChatError(raw, options = {}) {
   if (options.toast !== false) showToast(text, 'error', 7000);
   showNewMessageBadge();
 }
+
+// Git changes panel. The badge is refreshed when a run finishes, because
+// that is when the working tree is most likely to have changed.
+const gitPanel = createGitPanel({
+  button: document.getElementById('git-btn'),
+  badge: document.getElementById('git-badge'),
+});
+gitPanel.refresh();
 
 // File browser
 const fileSidebar = document.getElementById('file-sidebar');
@@ -1122,6 +1131,7 @@ function handleAgentEnd(event) {
     showChatError(last.errorMessage);
   }
   if (event?.contextUsage) applyContextUsage(event.contextUsage);
+  gitPanel.refresh();
   // Automatic compaction begins after agent_end. Keep the backend-authoritative
   // compaction phase if it has already arrived instead of flushing Web input.
   state.setStreaming(compactionState.active);
