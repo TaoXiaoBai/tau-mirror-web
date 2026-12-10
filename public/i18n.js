@@ -479,6 +479,13 @@ const en = {
   gitStatusUntracked: "Untracked",
   gitStatusConflict: "Conflict",
   gitFilesCount: "{n} changed",
+  forkAction: "Fork from a message",
+  forkActionDesc: "Branch into a new session that keeps everything before that message",
+  forkTitle: "Fork before which message?",
+  forkWorking: "Forking the session…",
+  forkOk: "Forked. Edit the message and send it again.",
+  forkNone: "There is no message to fork from yet.",
+  forkFail: "The fork was created, but Tau could not confirm it yet. Reconnecting…",
 };
 
 const zh = {
@@ -955,6 +962,13 @@ const zh = {
   gitStatusUntracked: "未跟踪",
   gitStatusConflict: "冲突",
   gitFilesCount: "{n} 个变更",
+  forkAction: "从某条消息分叉",
+  forkActionDesc: "分出一个新会话，保留该消息之前的全部内容",
+  forkTitle: "从哪条消息之前分叉？",
+  forkWorking: "正在分叉会话…",
+  forkOk: "已分叉，可以修改这条消息后重新发送。",
+  forkNone: "还没有可以分叉的消息。",
+  forkFail: "分叉已创建，但暂时无法确认，正在重新连接…",
 };
 
 const DICTS = { en, zh };

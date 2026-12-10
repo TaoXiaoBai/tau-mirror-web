@@ -1834,6 +1834,7 @@ const commands = [
   { icon: '🗜️', label: '整理上下文', desc: '压缩较早内容，释放可用空间', action: () => rpcCommand({ type: 'compact' }, '正在整理上下文…') },
   { icon: '📋', label: '导出 HTML', desc: '将当前会话保存为网页文件', action: () => rpcExportHtml() },
   { icon: '📊', label: '会话统计', desc: '查看消息、工具与上下文用量', action: () => showSessionStats() },
+  { icon: '🌿', get label() { return t('forkAction'); }, get desc() { return t('forkActionDesc'); }, action: () => forkSession() },
   { icon: '⬇️', label: '展开工具记录', desc: '展开本页所有工具调用', action: () => toolCardRenderer.expandAll() },
   { icon: '⬆️', label: '收起工具记录', desc: '收起本页所有工具调用', action: () => toolCardRenderer.collapseAll() },
 ];
@@ -3190,6 +3191,37 @@ async function newSession() {
   } finally {
     newSessionBtn.disabled = false;
     newSessionBtn.removeAttribute('aria-busy');
+  }
+}
+
+// Fork: branch into a new session that ends just before a chosen message,
+// and put that message back in the composer to edit and resend.
+async function forkSession() {
+  const list = await rpcCommand({ type: 'get_fork_messages' });
+  if (!list?.success) return;
+  const messages = list.data?.messages || [];
+  if (messages.length === 0) {
+    showToast(t('forkNone'), 'info', 2600);
+    return;
+  }
+  const labels = messages.map((message, index) => `${index + 1}. ${message.text}`);
+  const choice = await requestInlineDialog('select', { title: t('forkTitle'), options: labels });
+  const index = choice && !choice.cancelled ? labels.indexOf(choice.value) : -1;
+  if (index < 0) return;
+
+  const previousSessionFile = mirrorActiveSessionFile || '';
+  const result = await rpcCommand({ type: 'fork', entryId: messages[index].entryId }, t('forkWorking'));
+  if (!result?.success) return;
+  prepareForSessionSwitch({ action: 'new', previousSessionFile });
+  const switched = await waitForNewSession(previousSessionFile);
+  if (switched) {
+    messageInput.value = result.data?.text || '';
+    messageInput.dispatchEvent(new Event('input', { bubbles: true }));
+    if (!isMobile()) messageInput.focus();
+    showToast(t('forkOk'), 'success', 3200);
+  } else {
+    showToast(t('forkFail'), 'error', 5000);
+    wsClient.forceReconnect();
   }
 }
 

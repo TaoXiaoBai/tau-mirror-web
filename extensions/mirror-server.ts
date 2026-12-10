@@ -940,6 +940,23 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // Fork the session before a chosen user message (same switch path as
+  // /tau-resume: only a command context may replace the session).
+  pi.registerCommand("tau-fork", {
+    description: "Fork the Pi session at a message selected from Tau",
+    handler: async (args, ctx) => {
+      const entryId = args.trim();
+      if (!entryId) return;
+      try {
+        await ctx.waitForIdle();
+        await ctx.fork(entryId, { position: "before" });
+      } catch (e: any) {
+        console.error("[Mirror] Fork failed:", e?.message || e);
+        ctx.ui.notify(`Tau 分叉会话失败：${e?.message || e}`, "error");
+      }
+    },
+  });
+
   // Session replacement is available only on a command context. The browser
   // asks the event context to queue this command, then reconnects after Pi has
   // rebound the selected historical session.
@@ -2836,7 +2853,7 @@ export default function (pi: ExtensionAPI) {
 
   // Slash commands available in this session (extension commands, skills
   // and prompt templates). Tau's own plumbing commands are not offered.
-  const INTERNAL_COMMANDS = new Set(["tau-new", "tau-resume", "tau-reload-models", "tau", "taustart", "taustop", "qr"]);
+  const INTERNAL_COMMANDS = new Set(["tau-new", "tau-resume", "tau-fork", "tau-reload-models", "tau", "taustart", "taustop", "qr"]);
 
   function listSlashCommands(): Array<{ name: string; description: string; source: string }> {
     try {
@@ -3097,6 +3114,52 @@ export default function (pi: ExtensionAPI) {
           // The command supplies the required command-capable context without
           // creating a user-visible message.
           pi.sendUserMessage("/tau-new", { expandPromptTemplates: true });
+          break;
+        }
+
+        case "get_fork_messages": {
+          if (!ctx) {
+            sendTo(ws, error("get_fork_messages", "No context available"));
+            break;
+          }
+          const messages: Array<{ entryId: string; text: string; timestamp: string }> = [];
+          for (const entry of ctx.sessionManager.getBranch() as any[]) {
+            if (entry?.type !== "message" || entry.message?.role !== "user") continue;
+            const content = entry.message.content;
+            const text = typeof content === "string"
+              ? content
+              : Array.isArray(content) ? content.filter((b: any) => b?.type === "text").map((b: any) => b.text).join(" ") : "";
+            if (!text.trim()) continue;
+            messages.push({ entryId: String(entry.id), text: text.replace(/\s+/g, " ").trim().slice(0, 160), timestamp: entry.timestamp || "" });
+          }
+          sendTo(ws, success("get_fork_messages", { messages }));
+          break;
+        }
+
+        case "fork": {
+          if (!ctx) {
+            sendTo(ws, error("fork", "No context available"));
+            break;
+          }
+          if (!ctx.isIdle()) {
+            sendTo(ws, error("fork", "Pi is busy; wait until the current response finishes"));
+            break;
+          }
+          const forkEntry = (ctx.sessionManager.getBranch() as any[]).find((entry) => String(entry?.id) === String(command.entryId || ""));
+          if (!forkEntry || forkEntry.type !== "message" || forkEntry.message?.role !== "user" || !/^[\w-]+$/.test(String(forkEntry.id))) {
+            sendTo(ws, error("fork", "That message cannot be forked"));
+            break;
+          }
+          const forkContent = forkEntry.message.content;
+          const forkText = typeof forkContent === "string"
+            ? forkContent
+            : Array.isArray(forkContent) ? forkContent.filter((b: any) => b?.type === "text").map((b: any) => b.text).join("") : "";
+          const forkedFrom = ctx.sessionManager.getSessionFile() || "";
+          // Same hand-over as a new session: every tab learns that the
+          // authoritative session is about to change before Pi replaces it.
+          broadcast({ type: "session_switch", action: "new", previousSessionFile: forkedFrom, switching: true });
+          sendTo(ws, success("fork", { switching: true, previousSessionFile: forkedFrom, text: forkText }));
+          pi.sendUserMessage(`/tau-fork ${forkEntry.id}`, { expandPromptTemplates: true });
           break;
         }
 
