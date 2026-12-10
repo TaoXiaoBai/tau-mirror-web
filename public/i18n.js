@@ -413,6 +413,9 @@ const en = {
   ctxPiFallback: 'Pi config (provider omitted it)',
   ctxPiInfo: 'Pi model info',
   ctxTitle: 'Context: {used} / {total} · {source}',
+  loadFullContent: "Load full content",
+  loadFullFailed: "Could not load the full content",
+  imageAlt: "Attached image",
 };
 
 const zh = {
@@ -823,6 +826,9 @@ const zh = {
   ctxPiFallback: 'Pi 配置值（供应商未提供）',
   ctxPiInfo: 'Pi 模型信息',
   ctxTitle: '上下文：{used} / {total} · {source}',
+  loadFullContent: "加载全文",
+  loadFullFailed: "全文加载失败",
+  imageAlt: "已添加的图片",
 };
 
 const DICTS = { en, zh };

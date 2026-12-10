@@ -10,7 +10,7 @@
  * - Sends full state snapshot on client connect (messages, model, etc.)
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { WebSocketServer, WebSocket } from "ws";
 import * as http from "node:http";
 import * as fs from "node:fs";
@@ -18,6 +18,8 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { randomBytes } from "node:crypto";
 import QRCode from "qrcode";
+import { createStaticServer } from "../lib/static-assets.mjs";
+import { createFileMetaCache, mapLimit, readSessionHead, compileSearchQuery, searchSessionFile } from "../lib/session-scan.mjs";
 
 // Load tau settings from ~/.pi/agent/settings.json (falls back to env vars)
 function loadTauSettings(): { port: number; host: string; autoStart: boolean; user: string; pass: string; authEnabled?: boolean; projectsDir?: string } {
@@ -56,20 +58,13 @@ const HOST = !REQUESTED_LOOPBACK && (!AUTH_CONFIGURED || !authEnabled) ? "127.0.
 // @ts-ignore — __dirname is provided by jiti at runtime
 const STATIC_DIR = process.env.TAU_STATIC_DIR || findPublicDir();
 const STATIC_ROOT = path.resolve(STATIC_DIR);
-const STATIC_DIR_PREFIX = STATIC_ROOT.endsWith(path.sep) ? STATIC_ROOT : `${STATIC_ROOT}${path.sep}`;
+const staticServer = createStaticServer({ root: STATIC_ROOT });
 const MAX_FILE_PREVIEW = 8 * 1024 * 1024;
 const MAX_HTTP_BODY = 12 * 1024 * 1024;
 const MAX_WS_MESSAGE = 12 * 1024 * 1024;
 const IS_LOOPBACK_BIND = HOST === "127.0.0.1" || HOST === "::1" || HOST === "localhost";
 if (HOST !== REQUESTED_HOST) {
   console.warn(`[Mirror] Refusing unauthenticated listener on ${REQUESTED_HOST}; using 127.0.0.1 instead`);
-}
-
-function safeStaticPath(urlPath: string): string | null {
-  let decoded: string;
-  try { decoded = decodeURIComponent(urlPath); } catch { return null; }
-  const candidate = path.resolve(STATIC_ROOT, `.${decoded.startsWith('/') ? decoded : `/${decoded}`}`);
-  return candidate === STATIC_ROOT || candidate.startsWith(STATIC_DIR_PREFIX) ? candidate : null;
 }
 
 function setSecurityHeaders(res: http.ServerResponse) {
@@ -410,20 +405,6 @@ function isZombieProcess(pid: number): boolean {
     return true;
   }
 }
-
-// MIME types for static file serving
-const MIME_TYPES: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".js": "application/javascript; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".svg": "image/svg+xml",
-  ".ico": "image/x-icon",
-  ".woff": "font/woff",
-  ".woff2": "font/woff2",
-};
 
 function agentSettingsPath(): string {
   return path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), ".pi", "agent"), "settings.json");
@@ -2100,6 +2081,7 @@ export default function (pi: ExtensionAPI) {
   // Helper: send to one client
   // ═══════════════════════════════════════
   function sendTo(ws: WebSocket, data: any) {
+    flushPendingDelta();
     if (ws.readyState === WebSocket.OPEN) {
       // Never drop command responses: callers are waiting for these IDs.
       ws.send(JSON.stringify(data));
@@ -2109,7 +2091,58 @@ export default function (pi: ExtensionAPI) {
   // ═══════════════════════════════════════
   // Helper: broadcast to all clients
   // ═══════════════════════════════════════
+  // Streaming deltas arrive once per token. They are merged for a few
+  // milliseconds and sent as one frame; every other broadcast flushes the
+  // pending delta first, so ordering on the wire is unchanged.
+  const DELTA_COALESCE_MS = 24;
+  const COALESCED_DELTA_TYPES = new Set(["text_delta", "thinking_delta", "toolcall_delta"]);
+  let pendingDelta: { type: string; contentIndex: unknown; delta: string; rest: Record<string, any> } | null = null;
+  let pendingDeltaTimer: NodeJS.Timeout | null = null;
+
+  function flushPendingDelta() {
+    if (pendingDeltaTimer) {
+      clearTimeout(pendingDeltaTimer);
+      pendingDeltaTimer = null;
+    }
+    if (!pendingDelta) return;
+    const merged = { ...pendingDelta.rest, type: pendingDelta.type, contentIndex: pendingDelta.contentIndex, delta: pendingDelta.delta };
+    pendingDelta = null;
+    broadcastNow({ type: "event", event: { type: "message_update", assistantMessageEvent: merged } });
+  }
+
+  function broadcastMessageUpdate(assistantMessageEvent: any) {
+    if (!assistantMessageEvent || typeof assistantMessageEvent !== "object") {
+      broadcast({ type: "event", event: { type: "message_update", assistantMessageEvent } });
+      return;
+    }
+    // `partial` repeats the whole accumulated message on every token. The
+    // browser rebuilds the text from deltas, so sending it made streaming
+    // cost grow with the square of the answer length.
+    const { partial: _partial, ...lean } = assistantMessageEvent;
+    if (!COALESCED_DELTA_TYPES.has(lean.type) || typeof lean.delta !== "string") {
+      broadcast({ type: "event", event: { type: "message_update", assistantMessageEvent: lean } });
+      return;
+    }
+    if (pendingDelta && (pendingDelta.type !== lean.type || pendingDelta.contentIndex !== lean.contentIndex)) {
+      flushPendingDelta();
+    }
+    if (pendingDelta) {
+      pendingDelta.delta += lean.delta;
+    } else {
+      const { type, contentIndex, delta, ...rest } = lean;
+      pendingDelta = { type, contentIndex, delta, rest };
+    }
+    if (!pendingDeltaTimer) {
+      pendingDeltaTimer = setTimeout(flushPendingDelta, DELTA_COALESCE_MS);
+    }
+  }
+
   function broadcast(data: any) {
+    flushPendingDelta();
+    broadcastNow(data);
+  }
+
+  function broadcastNow(data: any) {
     const json = JSON.stringify(data);
     const eventType = data?.type === "event" ? data.event?.type : data?.type;
     const droppable = eventType === "message_update" || eventType === "tool_execution_update";
@@ -2345,10 +2378,7 @@ export default function (pi: ExtensionAPI) {
       // message_update also carries the complete accumulated assistant message;
       // broadcasting that on every delta creates quadratic JSON/network work.
       if (eventType === "message_update") {
-        broadcast({ type: "event", event: {
-          type: eventType,
-          assistantMessageEvent: event?.assistantMessageEvent,
-        } });
+        broadcastMessageUpdate(event?.assistantMessageEvent);
       } else if (eventType === "model_select") {
         // Model switches can originate in either the TUI or the browser. Include
         // the effective thinking level because Pi may clamp/change it as part of
@@ -2368,15 +2398,24 @@ export default function (pi: ExtensionAPI) {
       } else if (eventType === "turn_end") {
         // A turn ends after its assistant/tool messages have been persisted, so
         // this is an authoritative refresh point inside a longer agent task.
+        // The browser only reads the refreshed context usage here. The turn's
+        // message and tool results (possibly large) already arrived through
+        // message_end / tool_execution_end.
         broadcast({ type: "event", event: {
           type: eventType,
-          ...event,
           contextUsage: currentContextUsage(ctx),
         } });
       } else if (eventType === "agent_end") {
+        // agent_end repeats every message of the run. The browser only needs
+        // the final assistant message as a safety net after missed frames.
+        const runMessages = Array.isArray(event?.messages) ? event.messages : [];
+        let lastAssistant: any = null;
+        for (let i = runMessages.length - 1; i >= 0; i--) {
+          if (runMessages[i]?.role === "assistant") { lastAssistant = runMessages[i]; break; }
+        }
         broadcast({ type: "event", event: {
           type: eventType,
-          ...event,
+          messages: lastAssistant ? [lastAssistant] : [],
           contextUsage: currentContextUsage(ctx),
         } });
         // During automatic compaction agent_end precedes compaction_start/end.
@@ -2639,6 +2678,98 @@ export default function (pi: ExtensionAPI) {
     return [entry.type || "", msg.role || "", content.length, text.length, text.slice(-24)].join(":");
   }
 
+  // Entries travel to the browser without inline base64 images: each image
+  // block becomes a small reference that the <img> tag fetches lazily (and the
+  // browser caches). Oversized text blocks in the live snapshot are shortened
+  // and flagged, and the full entry stays available on demand, so nothing is
+  // silently lost.
+  const MAX_ENTRY_TEXT_LEN = 30000;
+  const MIN_INLINE_IMAGE_REF = 2048;
+
+  function slimEntry(entry: any, refQuery: string, trimText: boolean): any {
+    if (entry?.type !== "message" || !entry.message || !Array.isArray(entry.message.content)) return entry;
+    let modified = false;
+    let truncated = false;
+    const content = entry.message.content.map((block: any, index: number) => {
+      if (block?.type === "image" && typeof block.data === "string" && block.data.length > MIN_INLINE_IMAGE_REF) {
+        modified = true;
+        return {
+          type: "image",
+          mimeType: block.mimeType || "image/png",
+          ref: `/api/session-blob?${refQuery}&block=${index}`,
+          bytes: Math.floor(block.data.length * 0.75),
+        };
+      }
+      if (trimText && block?.type === "text" && typeof block.text === "string" && block.text.length > MAX_ENTRY_TEXT_LEN) {
+        modified = true;
+        truncated = true;
+        return {
+          ...block,
+          text: block.text.slice(0, MAX_ENTRY_TEXT_LEN) + `\n\n…[内容过长，已截断显示前 ${Math.round(MAX_ENTRY_TEXT_LEN / 1000)}K 字符，共 ${Math.round(block.text.length / 1000)}K 字符]`,
+          truncated: true,
+          fullLength: block.text.length,
+        };
+      }
+      return block;
+    });
+    if (!modified) return entry;
+    return {
+      ...entry,
+      ...(truncated ? { truncated: true, fullRef: `/api/session-entry?${refQuery}` } : {}),
+      message: { ...entry.message, content },
+    };
+  }
+
+  // Read one JSONL line that starts at a known byte offset.
+  async function readSessionLineAt(filePath: string, offset: number): Promise<any | null> {
+    const MAX_LINE_BYTES = 96 * 1024 * 1024;
+    const handle = await fs.promises.open(filePath, "r");
+    try {
+      const chunks: Buffer[] = [];
+      let position = offset;
+      let total = 0;
+      for (;;) {
+        const buffer = Buffer.allocUnsafe(256 * 1024);
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+        if (bytesRead === 0) break;
+        const slice = buffer.subarray(0, bytesRead);
+        const newline = slice.indexOf(10);
+        if (newline >= 0) {
+          chunks.push(slice.subarray(0, newline));
+          break;
+        }
+        chunks.push(slice);
+        position += bytesRead;
+        total += bytesRead;
+        if (total > MAX_LINE_BYTES) return null;
+      }
+      try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return null; }
+    } finally {
+      await handle.close();
+    }
+  }
+
+  // Resolve an entry reference produced by slimEntry: either a byte offset in
+  // a stored session file, or an id in the live session's in-memory entries.
+  async function resolveEntryRef(params: URLSearchParams): Promise<any | null> {
+    const entryId = params.get("entry") || "";
+    if (!entryId) return null;
+    const dirName = params.get("dir");
+    const file = params.get("file");
+    if (dirName && file) {
+      const filePath = resolveAllowedSessionPath(path.join(SESSIONS_DIR, dirName, file));
+      const offset = Number(params.get("offset"));
+      if (!filePath || !Number.isSafeInteger(offset) || offset < 0) return null;
+      const entry = await readSessionLineAt(filePath, offset);
+      return entry && String(entry.id) === entryId ? entry : null;
+    }
+    const entries = latestCtx?.sessionManager.getEntries() || [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (String((entries[i] as any)?.id) === entryId) return entries[i];
+    }
+    return null;
+  }
+
   function prepareSyncEntries(ctx: ExtensionContext) {
     // For very long sessions, only send the tail to avoid transmitting
     // tens of MB over WebSocket, which freezes both the server (JSON.stringify)
@@ -2649,24 +2780,7 @@ export default function (pi: ExtensionAPI) {
       entries = entries.slice(-MAX_SYNC_ENTRIES);
     }
 
-    const MAX_ENTRY_TEXT_LEN = 30000;
-    return entries.map((entry: any) => {
-      if (entry.type !== "message" || !entry.message) return entry;
-      const msg = entry.message;
-      if (!Array.isArray(msg.content)) return entry;
-
-      let modified = false;
-      const trimmedContent = msg.content.map((block: any) => {
-        if (block.type === "text" && typeof block.text === "string" && block.text.length > MAX_ENTRY_TEXT_LEN) {
-          modified = true;
-          return { ...block, text: block.text.slice(0, MAX_ENTRY_TEXT_LEN) + `\n\n…[内容过长，已截断显示前 ${Math.round(MAX_ENTRY_TEXT_LEN / 1000)}K 字符，共 ${Math.round(block.text.length / 1000)}K 字符]` };
-        }
-        return block;
-      });
-
-      if (!modified) return entry;
-      return { ...entry, message: { ...msg, content: trimmedContent } };
-    });
+    return entries.map((entry: any) => slimEntry(entry, `entry=${encodeURIComponent(String(entry?.id || ""))}`, true));
   }
 
   // ═══════════════════════════════════════
@@ -3589,51 +3703,14 @@ export default function (pi: ExtensionAPI) {
     // Default to index.html
     if (urlPath === "/") urlPath = "/index.html";
 
-    const filePath = safeStaticPath(urlPath);
-    if (!filePath) {
-      res.writeHead(403);
-      res.end("Forbidden");
-      return;
-    }
-
-    // Security: prevent directory traversal
-    if (!filePath.startsWith(STATIC_DIR)) {
-      res.writeHead(403);
-      res.end("Forbidden");
-      return;
-    }
-
-    // Check file exists
-    fs.stat(filePath, (err, stats) => {
-      if (err || !stats.isFile()) {
-        res.writeHead(404);
-        res.end("Not Found");
-        return;
-      }
-
-      const ext = path.extname(filePath).toLowerCase();
-      const contentType = MIME_TYPES[ext] || "application/octet-stream";
-      const etag = `W/"${stats.size}-${stats.mtimeMs.toFixed(0)}"`;
-      if (req.headers["if-none-match"] === etag) {
-        res.writeHead(304);
-        res.end();
-        return;
-      }
-      const immutable = ext === ".woff2" || ext === ".woff" || filePath.includes(`${path.sep}vendor${path.sep}`);
-      // App code changes together with the extension during /reload. Revalidate
-      // HTML/JS immediately so an old browser bundle does not speak an outdated
-      // model-selection protocol to the new server.
-      const cacheControl = ext === ".html" || ext === ".js"
-        ? "no-cache"
-        : immutable
-          ? "public, max-age=604800, immutable"
-          : "public, max-age=300";
-      res.writeHead(200, {
-        "Content-Type": contentType,
-        "Cache-Control": cacheControl,
-        ETag: etag,
-      });
-      fs.createReadStream(filePath).pipe(res);
+    // Compressed, memory-cached static serving shared with the hub.
+    staticServer.serve(req, res, urlPath).then((handled) => {
+      if (handled) return;
+      res.writeHead(404);
+      res.end("Not Found");
+    }).catch(() => {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
     });
   }
 
@@ -3781,6 +3858,40 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
 
     if (urlPath === "/api/sessions" && req.method === "GET") {
       serveSessionsList(res);
+      return;
+    }
+
+    // Lazy payloads referenced by slimmed entries: one image block, or the
+    // complete entry when the snapshot shortened its text.
+    if ((urlPath.startsWith("/api/session-blob?") || urlPath.startsWith("/api/session-entry?")) && req.method === "GET") {
+      const params = new URL(`http://localhost${req.url}`).searchParams;
+      const entry = await resolveEntryRef(params);
+      if (!entry) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Entry not found" }));
+        return;
+      }
+      if (urlPath.startsWith("/api/session-entry?")) {
+        const refQuery = (req.url || "").split("?")[1]?.replace(/(^|&)block=\d+/g, "") || "";
+        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ entry: slimEntry(entry, refQuery, false) }));
+        return;
+      }
+      const block = entry.message?.content?.[Number(params.get("block"))];
+      const allowed = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+      if (block?.type !== "image" || typeof block.data !== "string" || !allowed.has(block.mimeType || "image/png")) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Image not found" }));
+        return;
+      }
+      const body = Buffer.from(block.data, "base64");
+      // Entry ids never change, so the browser may keep the decoded image.
+      res.writeHead(200, {
+        "Content-Type": block.mimeType || "image/png",
+        "Content-Length": body.length,
+        "Cache-Control": "private, max-age=86400, immutable",
+      });
+      res.end(body);
       return;
     }
 
@@ -3972,12 +4083,23 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
   // ═══════════════════════════════════════
   // Sessions list endpoint
   // ═══════════════════════════════════════
+  // tmux/pgrep/lsof are synchronous child processes. Probing them on every
+  // sidebar refresh blocked Pi's event loop, so the answer is reused briefly.
+  let tmuxFilesCache: { at: number; files: Set<string> } | null = null;
   function getTmuxSessionFiles(): Set<string> {
+    const now = Date.now();
+    if (tmuxFilesCache && now - tmuxFilesCache.at < 15000) return tmuxFilesCache.files;
+    const files = probeTmuxSessionFiles();
+    tmuxFilesCache = { at: now, files };
+    return files;
+  }
+
+  function probeTmuxSessionFiles(): Set<string> {
     if (process.platform === "win32") return new Set();
     try {
       const { execFileSync } = require("node:child_process");
       // Get tmux pane PIDs without invoking a shell.
-      const paneOutput = execFileSync("tmux", ["list-panes", "-a", "-F", "#{pane_pid}"], { encoding: "utf8" });
+      const paneOutput = execFileSync("tmux", ["list-panes", "-a", "-F", "#{pane_pid}"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
       const tmuxFiles = new Set<string>();
 
       for (const shellPid of paneOutput.trim().split("\n").filter((value: string) => /^\d+$/.test(value))) {
@@ -4068,49 +4190,104 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     }
   }
 
+  // Parsed list metadata per session file, validated by size + mtime and
+  // persisted across restarts. An unchanged session costs one stat().
+  type SessionListMeta = {
+    id: string | null;
+    timestamp: string;
+    name: string | null;
+    firstMessage: string | null;
+    cwd: string | null;
+    userMessageCount: number;
+    lineCount: number;
+  };
+  const sessionMetaCache = createFileMetaCache({
+    persistPath: path.join(PI_AGENT_DIR, "tau-session-meta-v1.json"),
+    version: 1,
+    maxEntries: 20000,
+    maxFileBytes: 32 * 1024 * 1024,
+  });
+
+  async function sessionListMeta(filePath: string, stat: fs.Stats): Promise<SessionListMeta> {
+    const cached = sessionMetaCache.get(filePath, stat) as SessionListMeta | undefined;
+    if (cached) return cached;
+    const head = await readSessionHead(filePath);
+    let name: string | null = head.sessionName;
+    const latestName = await readLatestSessionNameForList(filePath);
+    if (latestName !== null) name = latestName || null;
+    const meta: SessionListMeta = {
+      id: head.id,
+      timestamp: head.timestamp,
+      name,
+      firstMessage: head.firstMessage,
+      cwd: head.cwd,
+      userMessageCount: head.userMessageCount,
+      lineCount: head.lineCount,
+    };
+    sessionMetaCache.set(filePath, stat, meta);
+    return meta;
+  }
+
   async function serveSessionsList(res: http.ServerResponse) {
     try {
-      if (!fs.existsSync(SESSIONS_DIR)) {
+      let dirEntries: fs.Dirent[];
+      try {
+        dirEntries = await fs.promises.readdir(SESSIONS_DIR, { withFileTypes: true });
+      } catch {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ projects: [] }));
         return;
       }
 
       const tmuxFiles = getTmuxSessionFiles();
-      const readline = await import("node:readline");
-      const dirEntries = fs.readdirSync(SESSIONS_DIR, { withFileTypes: true });
-      const projects: any[] = [];
+      const currentFile = latestCtx?.sessionManager.getSessionFile() || "";
+      const directories = dirEntries.filter((dir) => dir.isDirectory());
 
-      for (const dir of dirEntries) {
-        if (!dir.isDirectory()) continue;
-
+      const projectResults = await mapLimit(directories, 4, async (dir) => {
         const projectDir = path.join(SESSIONS_DIR, dir.name);
-        const files = fs.readdirSync(projectDir).filter(f => f.endsWith(".jsonl"));
+        let files: string[];
+        try {
+          files = (await fs.promises.readdir(projectDir)).filter((f) => f.endsWith(".jsonl"));
+        } catch {
+          return null;
+        }
         const decodedPath = dir.name.replace(/^--/, "/").replace(/--$/, "").replace(/-/g, "/");
 
-        const sessions: any[] = [];
-
-        for (const file of files) {
+        const parsedSessions = await mapLimit(files, 8, async (file) => {
           try {
             const filePath = path.join(projectDir, file);
-            const isCurrent = !!latestCtx && sessionPathsEqual(latestCtx.sessionManager.getSessionFile() || "", filePath);
-            const parsed = await parseSessionFile(filePath, readline, isCurrent);
+            const stat = await fs.promises.stat(filePath);
+            const meta = await sessionListMeta(filePath, stat);
+            if (!meta.id) return null;
+            const isCurrent = !!currentFile && sessionPathsEqual(currentFile, filePath);
+            // Pipe-mode runs leave tiny files that are not real conversations.
+            if (!isCurrent && meta.userMessageCount <= 1 && meta.lineCount <= 8) return null;
+            const isTmux = tmuxFiles.has(filePath);
+            return {
+              id: meta.id,
+              timestamp: meta.timestamp,
+              name: meta.name,
+              firstMessage: meta.firstMessage,
+              cwd: meta.cwd,
+              file,
+              filePath,
+              mtime: stat.mtimeMs,
+              ...(isTmux && { tmux: true }),
+            };
+          } catch {
+            return null;
+          }
+        });
 
-            if (parsed) {
-              const stat = fs.statSync(filePath);
-              const isTmux = tmuxFiles.has(filePath);
-              sessions.push({ ...parsed, file, filePath, mtime: stat.mtimeMs, ...(isTmux && { tmux: true }) });
-            }
-          } catch { /* skip */ }
-        }
-
+        const sessions = parsedSessions.filter(Boolean) as any[];
         sessions.sort((a, b) => b.mtime - a.mtime);
+        // The directory name encodes the cwd lossily ("-" stands for both "/"
+        // and a literal dash). Prefer the cwd recorded in the session header.
+        const recordedCwd = sessions.find((session) => typeof session.cwd === "string" && session.cwd)?.cwd;
+        return sessions.length > 0 ? { path: recordedCwd || decodedPath, dirName: dir.name, sessions } : null;
+      });
 
-        if (sessions.length > 0) {
-          projects.push({ path: decodedPath, dirName: dir.name, sessions });
-        }
-      }
-
+      const projects = projectResults.filter(Boolean) as any[];
       projects.sort((a, b) => {
         const aTime = a.sessions[0]?.mtime || 0;
         const bTime = b.sessions[0]?.mtime || 0;
@@ -4196,8 +4373,12 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
 
       const selected = lines.slice(-limit);
       const entries: any[] = [];
+      const refBase = `dir=${encodeURIComponent(dirName)}&file=${encodeURIComponent(file)}`;
       for (const line of selected) {
-        try { entries.push(JSON.parse(line.text)); } catch {}
+        try {
+          const entry = JSON.parse(line.text);
+          entries.push(slimEntry(entry, `${refBase}&offset=${line.start}&entry=${encodeURIComponent(String(entry?.id || ""))}`, false));
+        } catch {}
       }
       const cursor = selected.length > 0 ? selected[0].start : 0;
       res.writeHead(200, {
@@ -4218,62 +4399,6 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
         try { fs.closeSync(fd); } catch {}
       }
     }
-  }
-
-  // ═══════════════════════════════════════
-  // Parse session file header
-  // ═══════════════════════════════════════
-  async function parseSessionFile(filePath: string, readline: any, includeEmpty = false) {
-    const stream = fs.createReadStream(filePath, { encoding: "utf8" });
-    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
-
-    let header: any = null;
-    let firstMessage: string | null = null;
-    let sessionName: string | null = null;
-    let userMessageCount = 0;
-    let lineCount = 0;
-
-    for await (const line of rl) {
-      if (!line.trim()) continue;
-      lineCount++;
-
-      try {
-        const entry = JSON.parse(line);
-        if (entry.type === "session") header = entry;
-        else if (entry.type === "session_info" && entry.name) sessionName = entry.name;
-        else if (entry.type === "message" && entry.message?.role === "user") {
-          userMessageCount++;
-          if (!firstMessage) {
-            const content = entry.message.content;
-            if (typeof content === "string") firstMessage = content.substring(0, 120);
-            else if (Array.isArray(content)) {
-              const tb = content.find((b: any) => b.type === "text");
-              if (tb) firstMessage = tb.text.substring(0, 120);
-            }
-          }
-        }
-      } catch { /* skip */ }
-
-      if (lineCount > 50 && firstMessage) break;
-    }
-
-    rl.close();
-    stream.destroy();
-
-    const latestName = await readLatestSessionNameForList(filePath);
-    if (latestName !== null) sessionName = latestName || null;
-
-    if (!header?.id) return null;
-    if (!includeEmpty && userMessageCount <= 1 && lineCount <= 8) return null; // pipe mode
-
-
-    return {
-      id: header.id,
-      timestamp: header.timestamp || "",
-      name: sessionName,
-      firstMessage,
-      cwd: header.cwd || null,
-    };
   }
 
   // ═══════════════════════════════════════
@@ -4336,119 +4461,79 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
 
   async function serveSearch(res: http.ServerResponse, query: string, req?: http.IncomingMessage) {
     try {
-      if (!query || query.length < 2) {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ results: [] }));
-        return;
-      }
-
-      const q = query.toLowerCase();
-      const readline = await import("node:readline");
-      const results: any[] = [];
       const MAX_RESULTS = 30;
+      const compiled = compileSearchQuery(query);
+      const respond = (results: any[]) => {
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ results }));
+      };
+      if (!compiled.needle) return respond([]);
 
-      if (!fs.existsSync(SESSIONS_DIR)) {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ results: [] }));
-        return;
+      let dirEntries: fs.Dirent[];
+      try {
+        dirEntries = await fs.promises.readdir(SESSIONS_DIR, { withFileTypes: true });
+      } catch {
+        return respond([]);
       }
 
-      const dirEntries = fs.readdirSync(SESSIONS_DIR, { withFileTypes: true });
-
-      for (const dir of dirEntries) {
-        if (!dir.isDirectory()) continue;
-        if (results.length >= MAX_RESULTS) break;
-
+      // Collect every session file, newest first, so the result cap keeps the
+      // most recent conversations instead of whatever directory came first.
+      const candidates: Array<{ filePath: string; project: string; mtimeMs: number }> = [];
+      await mapLimit(dirEntries.filter((dir) => dir.isDirectory()), 4, async (dir) => {
         const projectDir = path.join(SESSIONS_DIR, dir.name);
-        const decodedPath = dir.name.replace(/^--/, "/").replace(/--$/, "").replace(/-/g, "/");
-        const files = fs.readdirSync(projectDir).filter(f => f.endsWith(".jsonl"));
-
-        for (const file of files) {
-          if (req?.destroyed || res.destroyed) return;
-          if (results.length >= MAX_RESULTS) break;
-
+        const project = dir.name.replace(/^--/, "/").replace(/--$/, "").replace(/-/g, "/");
+        let files: string[] = [];
+        try { files = (await fs.promises.readdir(projectDir)).filter((f) => f.endsWith(".jsonl")); } catch {}
+        await mapLimit(files, 8, async (file) => {
+          const filePath = path.join(projectDir, file);
           try {
-            const filePath = path.join(projectDir, file);
-            const stream = fs.createReadStream(filePath, { encoding: "utf8" });
-            const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+            const stat = await fs.promises.stat(filePath);
+            candidates.push({ filePath, project, mtimeMs: stat.mtimeMs });
+          } catch {}
+        });
+      });
+      candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-            let sessionId = "";
-            let sessionName = "";
-            let sessionTimestamp = "";
-            let firstMessage = "";
-            const matches: any[] = [];
+      const abort = new AbortController();
+      // res "close" fires when the client goes away before the answer.
+      const onClose = () => abort.abort();
+      res.on("close", onClose);
 
-            for await (const line of rl) {
-              if (req?.destroyed || res.destroyed) {
-                rl.close();
-                stream.destroy();
-                return;
-              }
-              if (!line.trim()) continue;
-              try {
-                const entry = JSON.parse(line);
-
-                if (entry.type === "session") {
-                  sessionId = entry.id;
-                  sessionTimestamp = entry.timestamp || "";
-                }
-                if (entry.type === "session_info" && entry.name) {
-                  sessionName = entry.name;
-                }
-                if (entry.type === "message") {
-                  const content = entry.message?.content;
-                  let text = "";
-                  if (typeof content === "string") text = content;
-                  else if (Array.isArray(content)) {
-                    text = content.filter((b: any) => b.type === "text").map((b: any) => b.text).join(" ");
-                  }
-
-                  if (!firstMessage && entry.message?.role === "user" && text) {
-                    firstMessage = text.substring(0, 120);
-                  }
-
-                  if (text && text.toLowerCase().includes(q)) {
-                    // Extract a snippet around the match
-                    const idx = text.toLowerCase().indexOf(q);
-                    const start = Math.max(0, idx - 60);
-                    const end = Math.min(text.length, idx + q.length + 60);
-                    const snippet = (start > 0 ? "…" : "") + text.substring(start, end) + (end < text.length ? "…" : "");
-
-                    matches.push({
-                      role: entry.message?.role || "unknown",
-                      snippet: snippet.replace(/\n/g, " "),
-                    });
-
-                    if (matches.length >= 3) break; // max 3 matches per session
-                  }
-                }
-              } catch { /* skip line */ }
+      const results: any[] = [];
+      const BATCH = 8;
+      try {
+        for (let offset = 0; offset < candidates.length && results.length < MAX_RESULTS; offset += BATCH) {
+          if (abort.signal.aborted || req?.destroyed || res.destroyed) return;
+          const batch = candidates.slice(offset, offset + BATCH);
+          const found = await Promise.all(batch.map(async (candidate) => {
+            try {
+              const hit = await searchSessionFile(candidate.filePath, compiled, { maxMatches: 3, signal: abort.signal });
+              if (!hit) return null;
+              const latestName = await readLatestSessionNameForList(candidate.filePath);
+              return {
+                filePath: candidate.filePath,
+                project: candidate.project,
+                sessionId: hit.sessionId,
+                sessionName: latestName !== null ? latestName : hit.sessionName,
+                sessionTimestamp: hit.sessionTimestamp,
+                firstMessage: hit.firstMessage,
+                matches: hit.matches,
+              };
+            } catch {
+              return null;
             }
-
-            rl.close();
-            stream.destroy();
-
-            const latestName = await readLatestSessionNameForList(filePath);
-            if (latestName !== null) sessionName = latestName;
-
-            if (matches.length > 0) {
-              results.push({
-                filePath,
-                project: decodedPath,
-                sessionId,
-                sessionName,
-                sessionTimestamp,
-                firstMessage,
-                matches,
-              });
-            }
-          } catch { /* skip file */ }
+          }));
+          for (const item of found) {
+            if (item && results.length < MAX_RESULTS) results.push(item);
+          }
         }
+      } finally {
+        res.off("close", onClose);
       }
-
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ results }));
+      respond(results);
     } catch (err: any) {
+      if (res.destroyed || res.writableEnded) return;
       res.writeHead(500, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: err.message }));
     }
@@ -4730,7 +4815,11 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     runtimeActive = false;
     runtimeGeneration++;
     latestCtx = null;
+    if (pendingDeltaTimer) clearTimeout(pendingDeltaTimer);
+    pendingDeltaTimer = null;
+    pendingDelta = null;
     persistSessionNameCache();
+    sessionMetaCache.flush();
     stopServer();
     console.log("[Mirror] Server shut down");
   });

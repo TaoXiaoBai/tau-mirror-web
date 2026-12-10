@@ -1,0 +1,22 @@
+/*
+ * Tau 2 additions. New features keep their styles here so style.css and
+ * upgrade.css stay untouched. Colors come from the existing theme variables.
+ */
+
+/* ── Load full content (shortened snapshot entries) ───────────────────── */
+.load-full-btn {
+  display: inline-flex;
+  align-items: center;
+  margin: 6px 0 2px;
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--accent-text, var(--text));
+  background: var(--accent-subtle, transparent);
+  border: 1px solid var(--border-hover, var(--border));
+  border-radius: 6px;
+  cursor: pointer;
+}
+.load-full-btn:hover { border-color: var(--border-bright, var(--border-hover)); }
+.load-full-btn:disabled { opacity: 0.55; cursor: progress; }
+.tool-card > .load-full-btn { margin: 6px 10px 8px; }

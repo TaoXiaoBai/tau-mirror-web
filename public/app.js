@@ -2,6 +2,7 @@
  * Main App - Ties everything together
  */
 
+import { withBase, BASE, IN_HUB, wsUrl as buildWsUrl } from './base.js';
 import { WebSocketClient } from './websocket-client.js';
 import { StateManager } from './state.js';
 import { MessageRenderer } from './message-renderer.js';
@@ -22,7 +23,7 @@ import { t, applyDomTranslations, getLocalePreference, setLocalePreference, onLo
 
 
 // Initialize components
-const wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws';
+const wsUrl = buildWsUrl();
 const wsClient = new WebSocketClient(wsUrl);
 const state = new StateManager();
 const messageRenderer = new MessageRenderer(document.getElementById('messages'));
@@ -1618,7 +1619,7 @@ function renderAttachmentPreviews() {
       el.title = fp.path;
       const thumb = document.createElement('img');
       thumb.style.cssText = 'width:100%;height:100%;object-fit:cover';
-      thumb.src = `/api/file/preview?path=${encodeURIComponent(fp.path)}`;
+      thumb.src = withBase(`/api/file/preview?path=${encodeURIComponent(fp.path)}`);
       thumb.onerror = () => {
         el.classList.add('file-chip');
         thumb.remove();
@@ -3626,6 +3627,44 @@ function scheduleHistoryWork(callback, background = false) {
   requestAnimationFrame(() => setTimeout(callback, background ? 8 : 0));
 }
 
+// The live snapshot shortens very long text blocks. Each shortened entry
+// carries a reference to its complete form, loaded only when asked for.
+function attachFullEntryLoader(entry, anchorEl, apply) {
+  if (!entry?.truncated || !entry.fullRef || !anchorEl) return;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'load-full-btn';
+  btn.textContent = t('loadFullContent');
+  btn.addEventListener('click', async (event) => {
+    event.stopPropagation();
+    btn.disabled = true;
+    try {
+      const res = await fetch(withBase(entry.fullRef));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (!data.entry) throw new Error('missing entry');
+      btn.remove();
+      apply(data.entry);
+    } catch {
+      btn.disabled = false;
+      showToast(t('loadFullFailed'), 'error', 3200);
+    }
+  });
+  anchorEl.appendChild(btn);
+}
+
+// Render a replacement off-screen, then swap it in where the old one sits.
+function replaceRenderedMessage(oldEl, render) {
+  if (!oldEl?.isConnected) return;
+  const holder = document.createDocumentFragment();
+  messageRenderer.setMountTarget(holder);
+  let next = null;
+  try { next = render(); } finally { messageRenderer.setMountTarget(null); }
+  if (!next) return;
+  oldEl.replaceWith(next);
+  messageRenderer.flushPendingMath(next.parentElement || undefined);
+}
+
 function renderSessionHistory(entries, options = {}) {
   const prepend = !!options.prepend;
   const deferOlder = options.deferOlder !== false;
@@ -3668,12 +3707,17 @@ function renderSessionHistory(entries, options = {}) {
       const images = Array.isArray(msg.content)
         ? msg.content.filter((b) => b.type === 'image').map((b) => ({
             data: b.source?.data || b.data || '',
-            mimeType: b.source?.media_type || b.media_type || 'image/png',
+            url: b.ref ? withBase(b.ref) : '',
+            mimeType: b.mimeType || b.source?.media_type || b.media_type || 'image/png',
           }))
         : [];
       if (content || images.length > 0) {
         userCount++;
-        messageRenderer.renderUserMessage({ content: content || '', images: images.length > 0 ? images : undefined }, true);
+        const el = messageRenderer.renderUserMessage({ content: content || '', images: images.length > 0 ? images : undefined }, true);
+        attachFullEntryLoader(entry, el, (full) => {
+          const text = (full.message?.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+          replaceRenderedMessage(el, () => messageRenderer.renderUserMessage({ content: text, images: images.length > 0 ? images : undefined }, true));
+        });
       }
       return;
     }
@@ -3694,7 +3738,11 @@ function renderSessionHistory(entries, options = {}) {
         messageRenderer.renderError(humanizeModelError(msg.errorMessage), true);
       } else if (text || thinkingBlocks.length > 0) {
         assistantCount++;
-        messageRenderer.renderAssistantMessage({ content: contentBlocks.length > 0 ? contentBlocks : text, usage: msg.usage }, false, true);
+        const el = messageRenderer.renderAssistantMessage({ content: contentBlocks.length > 0 ? contentBlocks : text, usage: msg.usage }, false, true);
+        attachFullEntryLoader(entry, el, (full) => {
+          const blocks = (full.message?.content || []).filter((b) => b.type === 'text' || b.type === 'thinking');
+          replaceRenderedMessage(el, () => messageRenderer.renderAssistantMessage({ content: blocks, usage: full.message?.usage }, false, true));
+        });
       }
 
       for (const tc of toolCalls) {
@@ -3707,6 +3755,9 @@ function renderSessionHistory(entries, options = {}) {
     if (msg.role === 'toolResult') {
       toolResultCount++;
       toolCardRenderer.addHistoryResult(msg.toolCallId, { content: msg.content || [] }, msg.isError);
+      attachFullEntryLoader(entry, toolCardRenderer.toolCards.get(msg.toolCallId), (full) => {
+        toolCardRenderer.addHistoryResult(msg.toolCallId, { content: full.message?.content || [] }, full.message?.isError);
+      });
     }
   }
 

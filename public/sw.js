@@ -1,7 +1,7 @@
 // Tau Service Worker — minimal, just enables PWA install
 // No aggressive caching since Tau connects to a live local server
 
-const CACHE_NAME = 'tau-v38';
+const CACHE_NAME = 'tau-v39';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -9,6 +9,8 @@ self.addEventListener('install', (event) => {
       '/',
       '/style.css',
       '/upgrade.css',
+      '/tau2.css',
+      '/base.js',
       '/app.js',
       '/i18n.js',
       '/state.js',
@@ -40,7 +42,10 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
   if (event.request.method !== 'GET') return;
+  // Live endpoints are never intercepted: the root API/WebSocket, the hub
+  // control API, and everything proxied to a session under /w/<port>/.
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws')) return;
+  if (url.pathname.startsWith('/hub/') || url.pathname.startsWith('/w/')) return;
 
   event.respondWith(
     fetch(event.request).catch(() => caches.match(event.request).then((cached) => {

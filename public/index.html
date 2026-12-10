@@ -45,6 +45,21 @@
   </script>
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="upgrade.css">
+  <link rel="stylesheet" href="tau2.css">
+  <!-- Fetch the module graph in parallel instead of discovering it level by level. -->
+  <link rel="modulepreload" href="app.js">
+  <link rel="modulepreload" href="base.js">
+  <link rel="modulepreload" href="websocket-client.js">
+  <link rel="modulepreload" href="state.js">
+  <link rel="modulepreload" href="message-renderer.js">
+  <link rel="modulepreload" href="markdown.js">
+  <link rel="modulepreload" href="tool-card.js">
+  <link rel="modulepreload" href="dialogs.js">
+  <link rel="modulepreload" href="session-sidebar.js">
+  <link rel="modulepreload" href="themes.js">
+  <link rel="modulepreload" href="file-browser.js">
+  <link rel="modulepreload" href="launcher.js">
+  <link rel="modulepreload" href="i18n.js">
 </head>
 <body>
   <div class="app-layout">
