@@ -2362,6 +2362,19 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // The hub must outlive this Pi process, so it is started from a separate
+  // terminal. This command prints the exact command for this installation.
+  pi.registerCommand("tau-hub", {
+    description: "Show how to start the Tau hub (persistent, parallel sessions)",
+    handler: async (_args, ctx) => {
+      const hubScript = path.resolve(__dirname, "..", "bin", "tau.mjs");
+      ctx.ui.notify(
+        `Tau hub keeps sessions running without this terminal. In another terminal run:\n  node ${JSON.stringify(hubScript)} serve\nThen open http://localhost:3000`,
+        "info",
+      );
+    },
+  });
+
   pi.registerCommand("qr", {
     description: "Show QR code for Tau mirror URL",
     handler: async (_args, ctx) => {
@@ -2853,7 +2866,7 @@ export default function (pi: ExtensionAPI) {
 
   // Slash commands available in this session (extension commands, skills
   // and prompt templates). Tau's own plumbing commands are not offered.
-  const INTERNAL_COMMANDS = new Set(["tau-new", "tau-resume", "tau-fork", "tau-reload-models", "tau", "taustart", "taustop", "qr"]);
+  const INTERNAL_COMMANDS = new Set(["tau-new", "tau-resume", "tau-fork", "tau-reload-models", "tau", "tau-hub", "taustart", "taustop", "qr"]);
 
   function listSlashCommands(): Array<{ name: string; description: string; source: string }> {
     try {

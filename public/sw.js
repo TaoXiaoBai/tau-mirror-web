@@ -1,7 +1,7 @@
 // Tau Service Worker — minimal, just enables PWA install
 // No aggressive caching since Tau connects to a live local server
 
-const CACHE_NAME = 'tau-v39';
+const CACHE_NAME = 'tau-v40';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -11,6 +11,12 @@ self.addEventListener('install', (event) => {
       '/upgrade.css',
       '/tau2.css',
       '/base.js',
+      '/highlight.js',
+      '/autocomplete.js',
+      '/notifications.js',
+      '/git-panel.js',
+      '/file-browser.js',
+      '/launcher.js',
       '/app.js',
       '/i18n.js',
       '/state.js',
