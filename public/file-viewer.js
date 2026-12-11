@@ -2,7 +2,35 @@
 // images, audio and video, PDF and a readable preview of Word documents.
 // Reloads by itself when the file changes on disk. Loaded on first use.
 
-import { t } from './i18n.js';
+import { addStrings, t } from './i18n.js';
+import { paneStylesReady } from './pane-style.js';
+
+addStrings({
+  en: {
+    fileViewer: "File viewer",
+    fileDownload: "Download",
+    fileShowSource: "Source",
+    fileShowPreview: "Preview",
+    fileTruncated: "Only the beginning is shown. The whole file is {size}.",
+    fileRefreshed: "updated just now",
+    fileNoPreview: "This kind of file has no preview. Use Download to get it.",
+    fileOpenFailed: "Could not open the file",
+    fileEmptyDocument: "The document has no text.",
+    fileDocumentTruncated: "The document is long; only its beginning is shown.",
+  },
+  zh: {
+    fileViewer: "文件查看",
+    fileDownload: "下载",
+    fileShowSource: "源码",
+    fileShowPreview: "预览",
+    fileTruncated: "只显示了开头部分。整个文件有 {size}。",
+    fileRefreshed: "刚刚已更新",
+    fileNoPreview: "这种文件无法预览，可以点“下载”取回。",
+    fileOpenFailed: "打开文件失败",
+    fileEmptyDocument: "文档里没有文字。",
+    fileDocumentTruncated: "文档较长，只显示了开头部分。",
+  },
+});
 import { withBase } from './base.js';
 import { renderMarkdown } from './markdown.js';
 import { highlightSource } from './highlight.js';
@@ -265,6 +293,7 @@ export function createFileViewer({ host, notify, insertPath }) {
   const api = {
     /** @param {string} path @param {{ line?: number | null, endLine?: number | null }} [where] */
     async open(path, where = {}) {
+      await paneStylesReady();
       current = { path, info: null, mode: null, line: where.line || null, endLine: where.endLine || null };
       name.textContent = path.split(/[\\/]/).pop();
       meta.textContent = '';

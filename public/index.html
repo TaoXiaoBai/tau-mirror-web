@@ -25,6 +25,7 @@
   <link rel="modulepreload" href="state.js">
   <link rel="modulepreload" href="message-renderer.js">
   <link rel="modulepreload" href="markdown.js">
+  <link rel="modulepreload" href="file-refs.js">
   <link rel="modulepreload" href="stream-markdown.js">
   <link rel="modulepreload" href="thinking.js">
   <link rel="modulepreload" href="tool-card.js">
@@ -252,8 +253,15 @@
       </div>
       <button class="settings-close" id="settings-close" aria-label="Close settings" data-i18n-aria="closeSettings"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
+    <div class="settings-tabs" role="tablist" aria-label="Settings sections">
+      <button type="button" class="settings-tab active" role="tab" aria-selected="true" aria-controls="settings-pane-general" data-settings-tab="general" data-i18n="settingsTabGeneral">General</button>
+      <button type="button" class="settings-tab" role="tab" aria-selected="false" aria-controls="settings-pane-accounts" data-settings-tab="accounts" data-i18n="settingsTabAccounts">Accounts and models</button>
+      <button type="button" class="settings-tab" role="tab" aria-selected="false" aria-controls="settings-pane-packages" data-settings-tab="packages" data-i18n="settingsTabPackages">Packages and skills</button>
+    </div>
     <div class="settings-body">
-      <div class="settings-pane" id="settings-pane-general">
+      <div class="settings-pane" id="settings-pane-accounts" role="tabpanel" hidden></div>
+      <div class="settings-pane" id="settings-pane-packages" role="tabpanel" hidden></div>
+      <div class="settings-pane" id="settings-pane-general" role="tabpanel">
         <div class="settings-section">
           <div class="settings-section-title" data-i18n="appearance">Appearance</div>
           <div class="settings-row settings-row-stacked-mobile">

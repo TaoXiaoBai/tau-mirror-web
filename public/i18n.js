@@ -552,18 +552,16 @@ const en = {
   compactedHere: "Context compacted here",
   close: "Close",
   loading: "Loading…",
-  fileViewer: "File viewer",
+  settingsSubtitleAccounts: "Sign in to providers and test models",
+  settingsSubtitlePackages: "Pi packages and the skills the model can use",
+  settingsTabGeneral: "General",
+  settingsTabAccounts: "Accounts and models",
+  settingsTabPackages: "Packages and skills",
+  copy: "Copy",
+  copied: "Copied",
+  pkgReloadFailed: "Pi could not reload right now",
   fileInsertPath: "Insert path",
   fileInserted: "Path added to the message",
-  fileDownload: "Download",
-  fileShowSource: "Source",
-  fileShowPreview: "Preview",
-  fileTruncated: "Only the beginning is shown. The whole file is {size}.",
-  fileRefreshed: "updated just now",
-  fileNoPreview: "This kind of file has no preview. Use Download to get it.",
-  fileOpenFailed: "Could not open the file",
-  fileEmptyDocument: "The document has no text.",
-  fileDocumentTruncated: "The document is long; only its beginning is shown.",
   fileRefNotFound: "No file matches {path} in this workspace",
   fileUpload: "Upload files here",
   fileUploading: "Uploading {name}…",
@@ -571,6 +569,7 @@ const en = {
   fileUploadFailed: "Could not upload {name}",
   fileTooLarge: "larger than the {limit} MB limit",
   fileBadName: "that file name cannot be used here",
+  fileReplace: "Replace",
   fileReplaceTitle: "Replace {name}?",
   fileReplaceMessage: "A file with this name is already in the folder. Uploading replaces it.",
   worktrees: "Worktrees",
@@ -1165,18 +1164,16 @@ const zh = {
   compactedHere: "此处压缩过上下文",
   close: "关闭",
   loading: "加载中…",
-  fileViewer: "文件查看",
+  settingsSubtitleAccounts: "登录供应商、测试模型",
+  settingsSubtitlePackages: "Pi 插件包，以及模型可以用的技能",
+  settingsTabGeneral: "通用",
+  settingsTabAccounts: "账号与模型",
+  settingsTabPackages: "插件与技能",
+  copy: "复制",
+  copied: "已复制",
+  pkgReloadFailed: "Pi 现在无法重新加载",
   fileInsertPath: "插入路径",
   fileInserted: "路径已加入输入框",
-  fileDownload: "下载",
-  fileShowSource: "源码",
-  fileShowPreview: "预览",
-  fileTruncated: "只显示了开头部分。整个文件有 {size}。",
-  fileRefreshed: "刚刚已更新",
-  fileNoPreview: "这种文件无法预览，可以点“下载”取回。",
-  fileOpenFailed: "打开文件失败",
-  fileEmptyDocument: "文档里没有文字。",
-  fileDocumentTruncated: "文档较长，只显示了开头部分。",
   fileRefNotFound: "工作区里找不到 {path}",
   fileUpload: "上传文件到这里",
   fileUploading: "正在上传 {name}…",
@@ -1184,6 +1181,7 @@ const zh = {
   fileUploadFailed: "上传 {name} 失败",
   fileTooLarge: "超过了 {limit} MB 的上限",
   fileBadName: "这个文件名在这里不能用",
+  fileReplace: "替换",
   fileReplaceTitle: "替换 {name}？",
   fileReplaceMessage: "目录里已经有同名文件，上传会替换它。",
   worktrees: "Worktree",
@@ -1248,6 +1246,17 @@ export function getLocalePreference() {
 export function getLocale() {
   const pref = getLocalePreference();
   return pref === 'auto' ? detectSystemLocale() : pref;
+}
+
+/**
+ * Add strings to the tables. Parts of the page that load on first use bring
+ * their own text this way instead of making every visit download it.
+ * @param {Record<string, Record<string, string>>} tables by locale
+ */
+export function addStrings(tables) {
+  for (const [locale, table] of Object.entries(tables)) {
+    if (DICTS[locale]) Object.assign(DICTS[locale], table);
+  }
 }
 
 export function t(key, vars = {}) {
