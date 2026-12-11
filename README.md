@@ -146,6 +146,10 @@ It is intentionally conservative: enabling it turns thinking off and remembers t
 - Keep the full history available through paging instead of silently truncating it. Very long blocks in the live view are shortened with a **Load full content** button; images load on demand.
 - **Fork** from any earlier message (quick actions menu): Pi branches into a new session that keeps everything before that message and puts the message back in the composer.
 
+### Themes
+
+Six built-in themes, and your own: **Settings → Appearance → New theme** starts from a built-in theme and lets you change a few colors, the chat text size and the fonts, with a live preview. Custom themes are kept in the browser and can be exported and imported as JSON. Theme colors are tokens defined in one file; see [docs/theming.md](docs/theming.md) for the token reference and the theme file format.
+
 ### Git changes
 
 The branch icon in the header opens a read-only view of the working tree: changed files with their status, and a per-file diff against the last commit. The badge shows how many files changed and refreshes when a run finishes.

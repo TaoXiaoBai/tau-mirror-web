@@ -18,7 +18,7 @@
   --font-sans: Inter, "SF Pro Text", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: "SF Mono", Menlo, Monaco, Consolas, monospace;
   --chat-font-size: 15px;
-  --chat-line-height: 1.78;
+  --chat-line-height: 1.72;
 
   /* Shape */
   --radius-xs: 4px;
@@ -86,6 +86,7 @@
   --accent-text: #9fc5f5;
   --accent-subtle: rgba(130, 174, 232, 0.12);
   --accent-glow: rgba(130, 174, 232, 0.16);
+  --on-accent: #ffffff;
 
   /* Conversation */
   --user-bubble: #293441;
@@ -158,6 +159,7 @@
   --accent-text: #b2c0ec;
   --accent-subtle: rgba(152, 169, 220, 0.13);
   --accent-glow: rgba(152, 169, 220, 0.16);
+  --on-accent: #ffffff;
 
   /* Conversation */
   --user-bubble: #30364a;
@@ -230,6 +232,7 @@
   --accent-text: #99bee6;
   --accent-subtle: rgba(124, 168, 215, 0.12);
   --accent-glow: rgba(124, 168, 215, 0.14);
+  --on-accent: #ffffff;
 
   /* Conversation */
   --user-bubble: #202c38;
@@ -303,6 +306,7 @@
   --accent-text: #0470b0;
   --accent-subtle: rgba(5, 128, 196, 0.06);
   --accent-glow: rgba(5, 128, 196, 0.15);
+  --on-accent: #ffffff;
 
   /* Conversation */
   --user-bubble: #2a96d6;
@@ -376,6 +380,7 @@
   --accent-text: #a05e3e;
   --accent-subtle: rgba(176, 106, 72, 0.08);
   --accent-glow: rgba(176, 106, 72, 0.15);
+  --on-accent: #ffffff;
 
   /* Conversation */
   --user-bubble: #b06a48;
@@ -449,6 +454,7 @@
   --accent-text: #5a6d4a;
   --accent-subtle: rgba(106, 125, 90, 0.08);
   --accent-glow: rgba(106, 125, 90, 0.15);
+  --on-accent: #ffffff;
 
   /* Conversation */
   --user-bubble: #6a7d5a;

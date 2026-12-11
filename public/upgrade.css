@@ -88,10 +88,12 @@ textarea {
 .project-header {
   min-height: 28px;
   padding: 5px 8px;
-  color: var(--text-dim);
-  font-size: 11px;
+  color: var(--text-secondary);
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.02em;
+  /* Folder names are identifiers: show them as they are spelled. */
+  letter-spacing: 0;
+  text-transform: none;
 }
 
 .session-item {
@@ -1703,8 +1705,10 @@ textarea {
   left: calc((100% + var(--tau-resize-track-width)) / 2);
 }
 
-.main:hover .conversation-resize-handle,
+/* The grips appear when the pointer reaches an edge (or a key focuses one),
+   not whenever it is somewhere over the conversation. */
 .conversation-resize-handle:hover,
+.conversation-resize-handle:focus-visible,
 body.resizing-conversation .conversation-resize-handle {
   opacity: 0.55;
 }
@@ -1999,7 +2003,7 @@ body.resizing-conversation #dialog-container .dialog {
   }
 
   .message-content {
-    font-size: 14.5px;
+    font-size: calc(var(--chat-font-size) - 0.5px);
     line-height: 1.72;
   }
 
@@ -2419,8 +2423,8 @@ body.resizing-conversation #dialog-container .dialog {
 }
 
 .message-content {
-  font-size: 15px;
-  line-height: 1.72;
+  font-size: var(--chat-font-size);
+  line-height: var(--chat-line-height);
 }
 
 .message.assistant .message-content {

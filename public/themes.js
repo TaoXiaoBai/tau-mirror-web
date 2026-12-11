@@ -158,6 +158,7 @@ export function deriveTokens(seeds = {}, options = {}, base = DEFAULT_DARK) {
     tokens['--accent-text'] = readableOn(accent, bg);
     tokens['--accent-subtle'] = alpha(accent, dark ? 0.14 : 0.1);
     tokens['--accent-glow'] = alpha(accent, 0.18);
+    tokens['--on-accent'] = contrast('#ffffff', accent) >= contrast('#161616', accent) ? '#ffffff' : '#161616';
   }
   const bubble = valid('userBubble');
   if (bubble) {

@@ -188,7 +188,7 @@ body.hub-page {
 .hub-btn.primary {
   border-color: transparent;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .hub-btn.primary:hover { filter: brightness(1.06); background: var(--accent); }
 .hub-btn:focus-visible,
@@ -434,7 +434,7 @@ code.hljs { background: transparent; }
   box-sizing: border-box;
   border-radius: var(--radius-pill);
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 10px;
   font-weight: 600;
   line-height: 15px;
@@ -595,4 +595,161 @@ code.hljs { background: transparent; }
   .git-panel { width: 100%; height: 100%; border: 0; border-radius: 0; }
   .git-panel-body { grid-template-columns: 1fr; grid-template-rows: minmax(0, 34%) 1fr; }
   .git-file-list { border-right: 0; border-bottom: 1px solid var(--border); }
+}
+
+/* ── Custom themes (Settings → Appearance) ────────────────────────────── */
+.theme-custom { margin-top: 12px; }
+.theme-custom-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.theme-custom-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.theme-custom .settings-inline-hint { margin-top: 6px; }
+
+.theme-btn {
+  min-height: 30px;
+  padding: 0 11px;
+  border: 1px solid var(--border-hover);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.theme-btn:hover { background: var(--bg-glass-hover); border-color: var(--border-bright); }
+.theme-btn.primary { border-color: transparent; background: var(--accent); color: var(--on-accent); }
+.theme-btn.primary:hover { background: var(--accent); filter: brightness(1.06); }
+.theme-btn.danger { margin-left: auto; color: var(--error); }
+.theme-btn:focus-visible,
+.theme-color-reset:focus-visible,
+.theme-color-picker:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.theme-editor {
+  display: grid;
+  gap: 14px;
+  padding: 14px;
+  border: 1px solid var(--border-hover);
+  border-radius: var(--radius-md);
+  background: var(--tau-surface);
+}
+.theme-editor-title { margin: 0; font-size: 14px; font-weight: 650; }
+.theme-editor-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.theme-field { display: grid; gap: 5px; min-width: 0; }
+.theme-field-label { font-size: 12px; color: var(--text-secondary); }
+.theme-field .settings-input { width: 100%; min-height: 32px; font-size: 13px; }
+.theme-field .settings-input[hidden] { display: none; }
+.theme-field-inline { grid-template-columns: 1fr minmax(120px, 1.2fr) 44px; align-items: center; }
+.theme-field-inline input[type="range"] { width: 100%; accent-color: var(--accent); }
+.theme-field-value { font-size: 12.5px; text-align: right; font-variant-numeric: tabular-nums; }
+
+.theme-fieldset {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.theme-fieldset legend {
+  padding: 0;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.theme-color-row {
+  display: grid;
+  grid-template-columns: 1fr 34px 96px 30px;
+  align-items: center;
+  gap: 8px;
+}
+.theme-color-name { font-size: 13px; }
+.theme-color-picker {
+  width: 34px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--border-hover);
+  border-radius: var(--radius-sm);
+  background: none;
+  cursor: pointer;
+}
+.theme-color-picker::-webkit-color-swatch-wrapper { padding: 2px; }
+.theme-color-picker::-webkit-color-swatch { border: 0; border-radius: 3px; }
+.theme-color-picker::-moz-color-swatch { border: 0; border-radius: 3px; }
+.theme-color-hex {
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-glass);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.theme-color-hex::placeholder { color: var(--text-dim); font-family: var(--font-sans); }
+.theme-color-hex:focus { outline: none; border-color: var(--accent); }
+.theme-color-reset {
+  width: 30px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 15px;
+  cursor: pointer;
+}
+.theme-color-reset:hover:not(:disabled) { background: var(--bg-glass-hover); color: var(--text-primary); }
+.theme-color-reset:disabled { visibility: hidden; }
+.theme-editor-warning {
+  margin: 2px 0 0;
+  padding: 7px 10px;
+  border: 1px solid var(--warning);
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+}
+.theme-editor-warning.hidden { display: none; }
+.theme-editor-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
+@media (max-width: 480px) {
+  .theme-editor-row { grid-template-columns: 1fr; }
+  .theme-color-row { grid-template-columns: 1fr 34px 84px 30px; }
+}
+
+/* ── Header: controls shrink or step aside instead of overlapping ─────── */
+.header { container: tau-header / inline-size; }
+.header-left { min-width: 0; }
+.header-left > .header-cluster { min-width: 0; }
+.header-left > .header-cluster > * { flex-shrink: 0; }
+/* The model name is the one thing that may truncate. */
+.header-left > .header-cluster > .model-dropdown { flex: 0 1 auto; min-width: 64px; }
+.model-dropdown-btn { max-width: 100%; }
+.model-dropdown-kicker {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@container tau-header (max-width: 900px) {
+  /* The level badge says enough without its "THINK" prefix. */
+  .thinking-tag-prefix { display: none; }
+  .header .status-text { display: none; }
+}
+@container tau-header (max-width: 760px) {
+  /* Token saver stays in Settings; keep the header chip only while it is on. */
+  #token-saver-control:has(.token-saver-tag:not(.on)) { display: none; }
+  #model-refresh-btn { display: none; }
+}
+@container tau-header (max-width: 430px) {
+  /* Git changes stay reachable from the quick actions menu. */
+  .header-actions .git-btn { display: none; }
 }

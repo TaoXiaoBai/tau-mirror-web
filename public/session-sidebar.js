@@ -566,12 +566,14 @@ export class SessionSidebar {
       const diffHours = Math.floor(diffMs / 3600000);
       const days = Math.floor(diffMs / 86400000);
 
-      if (diffMins < 1) return 'Just now';
-      if (diffMins < 60) return `${diffMins}m ago`;
-      if (diffHours < 24) return `${diffHours}h ago`;
-      if (days === 1) return 'Yesterday';
-      if (days < 7) return date.toLocaleDateString([], { weekday: 'long' });
-      return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+      // Follow the interface language, not the browser default.
+      const locale = document.documentElement.lang || undefined;
+      if (diffMins < 1) return t('timeJustNow');
+      if (diffMins < 60) return t('timeMinutesAgo', { n: diffMins });
+      if (diffHours < 24) return t('timeHoursAgo', { n: diffHours });
+      if (days === 1) return t('timeYesterday');
+      if (days < 7) return date.toLocaleDateString(locale, { weekday: 'long' });
+      return date.toLocaleDateString(locale, { month: 'short', day: 'numeric' });
     } catch {
       return '';
     }
