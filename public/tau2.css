@@ -132,7 +132,7 @@ body.hub-page {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   color: var(--text-secondary);
 }
@@ -215,7 +215,7 @@ body.hub-page {
 }
 .hub-new input {
   flex: 1;
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 13px;
 }
 .hub-new input:focus,
@@ -241,7 +241,7 @@ body.hub-page {
   border-radius: var(--radius-pill);
   background: transparent;
   color: var(--text-secondary);
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   cursor: pointer;
 }
@@ -329,32 +329,6 @@ body.hub-page {
 #hub-home-btn[hidden] { display: none; }
 
 /* ── Syntax highlighting (highlight.js token classes) ─────────────────── */
-:root {
-  --hl-keyword: #8a3ea8;
-  --hl-string: #256d2a;
-  --hl-number: #9c4310;
-  --hl-comment: #6b6a64;
-  --hl-function: #1f5fa8;
-  --hl-type: #0f6e75;
-  --hl-attr: #7a4a12;
-  --hl-meta: #5257a8;
-  --hl-add-bg: rgba(46, 160, 67, 0.16);
-  --hl-del-bg: rgba(218, 54, 51, 0.14);
-}
-:root[data-theme="night"],
-:root[data-theme="dawn"],
-:root[data-theme="midnight"] {
-  --hl-keyword: #cda5f7;
-  --hl-string: #a3d79e;
-  --hl-number: #f2ab7a;
-  --hl-comment: #9a9a94;
-  --hl-function: #8dbdf7;
-  --hl-type: #74d3d9;
-  --hl-attr: #e6c583;
-  --hl-meta: #b0b7f3;
-  --hl-add-bg: rgba(63, 185, 80, 0.20);
-  --hl-del-bg: rgba(248, 81, 73, 0.20);
-}
 code.hljs { background: transparent; }
 .hljs-keyword,
 .hljs-selector-tag,
@@ -434,7 +408,7 @@ code.hljs { background: transparent; }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 13px;
   color: var(--text-primary);
 }
@@ -565,7 +539,7 @@ code.hljs { background: transparent; }
 .git-file-status {
   flex-shrink: 0;
   width: 14px;
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 700;
   text-align: center;
@@ -591,14 +565,14 @@ code.hljs { background: transparent; }
   padding: 8px 16px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-solid);
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 12.5px;
 }
 .git-diff-lines {
   width: max-content;
   min-width: 100%;
   padding: 6px 0 16px;
-  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 12.5px;
   line-height: 1.55;
 }

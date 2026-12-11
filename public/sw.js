@@ -7,6 +7,8 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => cache.addAll([
       '/',
+      '/themes.css',
+      '/theme-boot.js',
       '/style.css',
       '/upgrade.css',
       '/tau2.css',
