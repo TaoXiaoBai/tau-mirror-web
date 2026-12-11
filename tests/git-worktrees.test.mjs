@@ -12,6 +12,9 @@ test.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 10,
 
 const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 
+// Git on Windows may check files out with CRLF line endings.
+const text = (file) => fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+
 let counter = 0;
 function makeRepo() {
   const root = path.join(base, `repo${++counter}`);
@@ -67,7 +70,7 @@ test("adds a worktree for a new branch, next to the repository by default", asyn
   assert.equal(result.ok, true, result.message);
   assert.ok(samePath(result.worktree.path, path.join(base, `${path.basename(root)}-feature-login`)));
   assert.equal(result.worktree.branch, "feature/login");
-  assert.equal(fs.readFileSync(path.join(result.worktree.path, "a.txt"), "utf8"), "one\n");
+  assert.equal(text(path.join(result.worktree.path, "a.txt")), "one\n");
 
   const list = await listWorktrees(root);
   assert.equal(list.length, 2);
@@ -87,11 +90,11 @@ test("checks out an existing branch at a chosen path, from a starting point", as
   const target = path.join(base, "custom place");
   const existing = await addWorktree(root, { branch: "old", path: target });
   assert.equal(existing.ok, true, existing.message);
-  assert.equal(fs.readFileSync(path.join(target, "a.txt"), "utf8"), "one\n");
+  assert.equal(text(path.join(target, "a.txt")), "one\n");
 
   const fromBase = await addWorktree(root, { branch: "from-old", createBranch: true, base: "old" });
   assert.equal(fromBase.ok, true, fromBase.message);
-  assert.equal(fs.readFileSync(path.join(fromBase.worktree.path, "a.txt"), "utf8"), "one\n");
+  assert.equal(text(path.join(fromBase.worktree.path, "a.txt")), "one\n");
 });
 
 test("refuses what cannot work, with a reason", async () => {
