@@ -5,7 +5,14 @@
 //
 //   node scripts/mock-provider.mjs --port 4010
 //
-// Prompts containing "TOOL" answer with a bash tool call first.
+// Prompt keywords select what is streamed:
+//   TOOL          a bash tool call first, then the canned answer
+//   REPEAT<n>     the canned answer n times (prose, list, code, math)
+//   PROSE<n>      n paragraphs with lists and no code fences
+//   CODE<n>       one fenced code block with n lines
+//   THINK<n>      n chunks of reasoning (reasoning_content) before the answer
+//   INLINETHINK   reasoning inline as <think>…</think> at the start of the text
+//   INTERLEAVE    reasoning, text, reasoning again, then the answer
 import http from "node:http";
 
 const args = process.argv.slice(2);
@@ -65,19 +72,46 @@ const server = http.createServer(async (req, res) => {
 
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
   sse(res, chunk(id, model, { role: "assistant", content: "" }));
+  // Split into small token-like fragments to mimic real streaming.
+  const stream = async (text, field = "content") => {
+    for (const token of text.match(/.{1,6}/gs) || []) {
+      sse(res, chunk(id, model, { [field]: token }));
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  };
+  const count = (name, fallback = 0) => Number(new RegExp(`${name}(\\d+)`).exec(lastText)?.[1] || fallback);
+  const REASONING = "**Reading the request**\n\nThe user wants an overview. I should check:\n\n1. what the entry point is\n2. how `render()` is called\n\n```js\nrender(state);\n```\n\n";
+
   if (wantsTool) {
+    for (let i = 0; i < count("THINK"); i++) await stream(REASONING, "reasoning_content");
     sse(res, chunk(id, model, { tool_calls: [{ index: 0, id: "call_mock_1", type: "function", function: { name: "bash", arguments: "" } }] }));
     sse(res, chunk(id, model, { tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ command: "echo tau-mock-tool && ls" }) } }] }));
     sse(res, chunk(id, model, {}, "tool_calls", { prompt_tokens: 120, completion_tokens: 12, total_tokens: 132 }));
   } else {
-    const repeat = Number(/REPEAT(\d+)/.exec(lastText)?.[1] || 1);
-    for (let r = 0; r < repeat; r++) {
-      for (const piece of ANSWER) {
-        // Split into small token-like fragments to mimic real streaming.
-        for (const token of piece.match(/.{1,6}/gs) || []) {
-          sse(res, chunk(id, model, { content: token }));
-          if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
-        }
+    if (count("THINK") > 0) {
+      for (let i = 0; i < count("THINK"); i++) await stream(REASONING, "reasoning_content");
+    }
+    if (/\bINTERLEAVE\b/.test(lastText)) {
+      await stream(REASONING, "reasoning_content");
+      await stream("First I will look at the entry point.\n\n");
+      await stream("That settles the first question. Now the second one.\n\n", "reasoning_content");
+    }
+    if (/\bINLINETHINK\b/.test(lastText)) {
+      await stream(`<think>\n${REASONING}Then answer briefly.\n</think>\n\n`);
+    }
+    if (count("PROSE") > 0) {
+      for (let i = 0; i < count("PROSE"); i++) {
+        await stream(`Paragraph ${i + 1} explains one idea in a few plain sentences so the renderer has ordinary prose to lay out, with **bold**, \`inline code\` and a [link](https://example.com/${i}).\n\n`);
+        if (i % 4 === 3) await stream(`1. first step of group ${i}\n2. second step\n\n3. a third step after a blank line\n\n- a bullet\n  - a nested bullet\n\n`);
+      }
+    } else if (count("CODE") > 0) {
+      await stream("Here is the file:\n\n```js\n");
+      for (let i = 0; i < count("CODE"); i++) await stream(`const value${i} = compute(${i}, "item-${i}"); // line ${i}\n`);
+      await stream("```\n\nDone.\n");
+    } else {
+      const repeat = count("REPEAT", 1);
+      for (let r = 0; r < repeat; r++) {
+        for (const piece of ANSWER) await stream(piece);
       }
     }
     sse(res, chunk(id, model, {}, "stop", { prompt_tokens: 100, completion_tokens: 80, total_tokens: 180 }));

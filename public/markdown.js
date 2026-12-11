@@ -50,8 +50,9 @@ export function renderMarkdown(text) {
   // Split into lines and process block-level elements
   const lines = text.split('\n');
   let html = '';
-  let inList = false;
-  let listType = '';
+  // Open lists, outermost first. Each entry keeps its <li> open so a more
+  // indented item can nest inside it.
+  const listStack = [];
   let inBlockquote = false;
   let blockquoteLines = [];
 
@@ -63,8 +64,39 @@ export function renderMarkdown(text) {
     }
   }
 
+  function closeList() {
+    html += `</li></${listStack.pop().type}>`;
+  }
+
   function flushList() {
-    if (inList) { html += `</${listType}>`; inList = false; }
+    while (listStack.length) closeList();
+  }
+
+  function openList(type, indent, { start = 1, task = false } = {}) {
+    if (type === 'ol') html += start !== 1 ? `<ol start="${start}">` : '<ol>';
+    else html += task ? '<ul class="task-list">' : '<ul>';
+    listStack.push({ type, indent });
+  }
+
+  // One list item of any kind. Nesting follows indentation: two or more
+  // spaces deeper than the current item starts a list inside it.
+  function listItem(type, indentText, body, options = {}) {
+    const indent = indentText.replace(/\t/g, '    ').length;
+    if (listStack.length === 0) {
+      openList(type, indent, options);
+    } else if (indent >= listStack[listStack.length - 1].indent + 2) {
+      openList(type, indent, options);
+    } else {
+      while (listStack.length > 1 && indent < listStack[listStack.length - 1].indent) closeList();
+      const top = listStack[listStack.length - 1];
+      if (top.type !== type) {
+        closeList();
+        openList(type, indent, options);
+      } else {
+        html += '</li>';
+      }
+    }
+    html += body;
   }
 
   // Check if a line is a table separator (e.g. |---|---|)
@@ -189,14 +221,9 @@ export function renderMarkdown(text) {
     // Task list (must check before regular list)
     const taskMatch = line.match(/^(\s*)[*\-+]\s+\[([ xX])\]\s+(.+)$/);
     if (taskMatch) {
-      if (!inList || listType !== 'ul') {
-        flushList();
-        html += '<ul class="task-list">';
-        inList = true;
-        listType = 'ul';
-      }
+      flushBlockquote();
       const checked = taskMatch[2] !== ' ';
-      html += `<li class="task-list-item"><input type="checkbox" disabled ${checked ? 'checked' : ''}> ${renderInline(taskMatch[3])}</li>`;
+      listItem('ul', taskMatch[1], `<li class="task-list-item"><input type="checkbox" disabled ${checked ? 'checked' : ''}> ${renderInline(taskMatch[3])}`, { task: true });
       continue;
     }
 
@@ -204,27 +231,16 @@ export function renderMarkdown(text) {
     const ulMatch = line.match(/^(\s*)[*\-+]\s+(.+)$/);
     if (ulMatch) {
       flushBlockquote();
-      if (!inList || listType !== 'ul') {
-        if (inList) html += `</${listType}>`;
-        html += '<ul>';
-        inList = true;
-        listType = 'ul';
-      }
-      html += `<li>${renderInline(ulMatch[2])}</li>`;
+      listItem('ul', ulMatch[1], `<li>${renderInline(ulMatch[2])}`);
       continue;
     }
 
-    // Ordered list
-    const olMatch = line.match(/^(\s*)\d+\.\s+(.+)$/);
+    // Ordered list. The first number is kept, so a list that resumes after a
+    // blank line or a code block continues counting instead of restarting at 1.
+    const olMatch = line.match(/^(\s*)(\d{1,9})\.\s+(.+)$/);
     if (olMatch) {
       flushBlockquote();
-      if (!inList || listType !== 'ol') {
-        if (inList) html += `</${listType}>`;
-        html += '<ol>';
-        inList = true;
-        listType = 'ol';
-      }
-      html += `<li>${renderInline(olMatch[2])}</li>`;
+      listItem('ol', olMatch[1], `<li>${renderInline(olMatch[3])}`, { start: Number(olMatch[2]) });
       continue;
     }
 

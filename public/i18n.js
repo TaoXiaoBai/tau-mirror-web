@@ -537,6 +537,12 @@ const en = {
   gitChangesActionDesc: "Changed files and diffs in this project",
   copyCode: "Copy",
   copiedCode: "Copied",
+  thinkingLabel: "Thinking",
+  thinkingActive: "Thinking",
+  thinkingDone: "Thought for",
+  thinkingSeconds: "{n}s",
+  thinkingHidden: "Reasoned; the model did not share the content",
+  thinkingRedacted: "Reasoning withheld by the provider",
 };
 
 const zh = {
@@ -1071,6 +1077,12 @@ const zh = {
   gitChangesActionDesc: "查看当前项目的变更文件和差异",
   copyCode: "复制",
   copiedCode: "已复制",
+  thinkingLabel: "思考过程",
+  thinkingActive: "正在思考",
+  thinkingDone: "思考完成",
+  thinkingSeconds: "{n} 秒",
+  thinkingHidden: "已思考，模型未提供思考内容",
+  thinkingRedacted: "思考内容已被模型方隐藏",
 };
 
 const DICTS = { en, zh };

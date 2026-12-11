@@ -3,46 +3,9 @@
  */
 
 import { renderMarkdown, renderUserMarkdown } from './markdown.js';
+import { StreamingMarkdown, ChunkedText } from './stream-markdown.js';
+import { splitInlineThinking } from './thinking.js';
 import { t } from './i18n.js';
-
-function findStableMarkdownEnd(src) {
-  // Only lock finished fences and tables. Lists / paragraphs can still grow,
-  // so splitting them would change the live layout.
-  let lastSafe = 0;
-  let inFence = false;
-  let inTable = false;
-  let lineStart = 0;
-  const len = src.length;
-  for (let i = 0; i <= len; i++) {
-    if (i !== len && src.charCodeAt(i) !== 10) continue;
-    const line = src.slice(lineStart, i);
-    const next = i === len ? len : i + 1;
-    const trimmed = line.trim();
-    if (line.startsWith('```')) {
-      inFence = !inFence;
-      inTable = false;
-      if (!inFence) lastSafe = next;
-      lineStart = next;
-      continue;
-    }
-    if (inFence) {
-      lineStart = next;
-      continue;
-    }
-    const isTable = trimmed.startsWith('|') && trimmed.endsWith('|');
-    if (isTable) {
-      inTable = true;
-      lineStart = next;
-      continue;
-    }
-    if (inTable) {
-      inTable = false;
-      lastSafe = lineStart;
-    }
-    lineStart = next;
-  }
-  return lastSafe > 0 && lastSafe < src.length ? lastSafe : 0;
-}
 
 function hasMathDelimiters(text) {
   const src = String(text || '');
@@ -95,6 +58,8 @@ export class MessageRenderer {
     this._bottomScrollFrame = null;
     this._scrollEpoch = 0;
     this._streamingPaintTimers = new Map();
+    // Incremental render state per streaming text element.
+    this._streams = new WeakMap();
     this._mountTarget = null;
     this._visibilityHandler = () => {
       if (document.visibilityState === 'hidden') {
@@ -114,7 +79,8 @@ export class MessageRenderer {
       if (!content) return;
       const expanded = !content.classList.contains('expanded');
       if (expanded && this._lazyThinking.has(id)) {
-        content.textContent = this._lazyThinking.get(id) || '';
+        // Reasoning is rendered (as Markdown) only when someone opens it.
+        this._fillThinking(content, this._lazyThinking.get(id) || '');
         this._lazyThinking.delete(id);
       }
       content.classList.toggle('expanded', expanded);
@@ -250,15 +216,27 @@ export class MessageRenderer {
     let hasMath = false;
 
     if (typeof message.content === 'string') {
-      hasMath = hasMathDelimiters(message.content);
-      contentHtml = isStreaming ? this.escapeHtml(message.content) : renderMarkdown(message.content);
+      const inline = isStreaming ? { thinking: '', text: message.content } : splitInlineThinking(message.content);
+      hasMath = hasMathDelimiters(inline.text);
+      if (inline.thinking) contentHtml += this.renderThinkingBlock(inline.thinking, isHistory);
+      contentHtml += isStreaming ? this.escapeHtml(inline.text) : renderMarkdown(inline.text);
     } else if (Array.isArray(message.content)) {
       // Providers may split one Markdown document into several adjacent text
       // blocks. Render adjacent text as one document so fences/tables/emphasis
       // can span block boundaries without disappearing or being malformed.
       let textRun = '';
+      let sawThinking = false;
       const flushTextRun = () => {
         if (!textRun) return;
+        // Some servers put reasoning at the start of the text as <think>…</think>.
+        if (!sawThinking && !isStreaming) {
+          const inline = splitInlineThinking(textRun);
+          if (inline.thinking) {
+            sawThinking = true;
+            contentHtml += this.renderThinkingBlock(inline.thinking, isHistory);
+            textRun = inline.text;
+          }
+        }
         hasMath ||= hasMathDelimiters(textRun);
         contentHtml += isStreaming ? this.escapeHtml(textRun) : renderMarkdown(textRun);
         textRun = '';
@@ -269,7 +247,8 @@ export class MessageRenderer {
           textRun += block.text;
         } else if (block.type === 'thinking') {
           flushTextRun();
-          contentHtml += this.renderThinkingBlock(block.thinking, isHistory);
+          sawThinking = true;
+          contentHtml += this.renderThinkingBlock(block.thinking, isHistory, { redacted: !!block.redacted });
         }
       }
       flushTextRun();
@@ -309,46 +288,81 @@ export class MessageRenderer {
     return div;
   }
 
-  renderThinkingBlock(thinking, lazy = false) {
-    const id = 'thinking-' + Math.random().toString(36).slice(2, 8);
-    if (lazy) this._lazyThinking.set(id, String(thinking || ''));
+  /** Put reasoning text into a thinking body, formatted. */
+  _fillThinking(contentEl, text) {
+    contentEl.classList.add('rendered');
+    contentEl.innerHTML = renderMarkdown(String(text || '').trim());
+    // The live view follows the newest line; a reader opening it starts at the top.
+    contentEl.scrollTop = 0;
+    this._renderMath(contentEl);
+  }
+
+  /**
+   * A finished thinking block (history, or a message that arrived whole).
+   * `options.redacted` marks reasoning the provider withheld.
+   */
+  renderThinkingBlock(thinking, lazy = false, options = {}) {
+    const text = String(thinking || '').trim();
+    const brain = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px" aria-hidden="true"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/></svg>';
+    if (!text) {
+      // Nothing to open: say so instead of offering an empty panel.
+      const label = this.escapeHtml(t(options.redacted ? 'thinkingRedacted' : 'thinkingHidden'));
+      return `<div class="thinking-block is-empty"><div class="thinking-toggle"><span class="thinking-label">${brain} ${label}</span></div></div>`;
+    }
+    const id = 'thinking-' + Math.random().toString(36).slice(2, 10);
+    // Always lazy: the body is built when the block is first opened.
+    this._lazyThinking.set(id, text);
     return `<div class="thinking-block">
-<div class="thinking-toggle" role="button" tabindex="0" aria-expanded="false"${lazy ? ` data-lazy-thinking="${id}"` : ` onclick="var c=document.getElementById('${id}');c.classList.toggle('expanded');this.classList.toggle('expanded');this.setAttribute('aria-expanded',String(c.classList.contains('expanded')))"`}>
-<span class="chevron"><svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor"><path d="M2 1l4 3-4 3z"/></svg></span>
-<span class="thinking-label"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-1px"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M12 5v13"/><path d="M6.5 9h11"/><path d="M7 13h10"/></svg> 思考过程</span>
-</div>
-<div class="thinking-content" id="${id}">${lazy ? '' : this.escapeHtml(thinking)}</div>
+<button type="button" class="thinking-toggle" aria-expanded="false" aria-controls="${id}" data-lazy-thinking="${id}">
+<span class="chevron"><svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor" aria-hidden="true"><path d="M2 1l4 3-4 3z"/></svg></span>
+<span class="thinking-label">${brain} ${this.escapeHtml(t('thinkingLabel'))}</span>
+</button>
+<div class="thinking-content" id="${id}"></div>
 </div>`;
   }
 
+  /** The thinking block that is receiving deltas, creating it when needed. */
   _ensureStreamingThinking(messageElement) {
-    let thinkingDiv = messageElement.querySelector('.streaming-thinking');
-    if (thinkingDiv) return thinkingDiv;
-
     const contentDiv = messageElement.querySelector('.message-content');
     if (!contentDiv) return null;
-    thinkingDiv = document.createElement('div');
+    const last = contentDiv.lastElementChild;
+    if (last?.classList.contains('streaming-thinking') && last.classList.contains('is-active')) return last;
+
+    // Reasoning that starts after some answer text gets its own block, in
+    // order, so close the text part that came before it.
+    if (last?.classList.contains('streaming-text')) this._finishStreamingText(last);
+
+    const thinkingDiv = document.createElement('div');
     thinkingDiv.className = 'thinking-block streaming-thinking is-active';
     thinkingDiv.dataset.startedAt = String(performance.now());
+    const id = 'thinking-' + Math.random().toString(36).slice(2, 10);
     thinkingDiv.innerHTML = `
-      <button type="button" class="thinking-toggle expanded" aria-expanded="true">
-        <span class="chevron"><svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor"><path d="M2 1l4 3-4 3z"/></svg></span>
+      <button type="button" class="thinking-toggle expanded" aria-expanded="true" aria-controls="${id}">
+        <span class="chevron"><svg width="8" height="8" viewBox="0 0 8 8" fill="currentColor" aria-hidden="true"><path d="M2 1l4 3-4 3z"/></svg></span>
         <span class="thinking-live-dot" aria-hidden="true"></span>
-        <span class="thinking-label"><span class="thinking-label-text">正在思考</span><span class="thinking-duration">0.0 秒</span></span>
+        <span class="thinking-label"><span class="thinking-label-text">${this.escapeHtml(t('thinkingActive'))}</span><span class="thinking-duration"></span></span>
       </button>
-      <div class="thinking-content expanded" role="status" aria-live="off"></div>`;
+      <div class="thinking-content expanded" id="${id}" role="status" aria-live="off"></div>`;
 
     const toggle = thinkingDiv.querySelector('.thinking-toggle');
     const content = thinkingDiv.querySelector('.thinking-content');
-    toggle?.addEventListener('click', () => {
+    // Appending costs the same however long the reasoning already is.
+    thinkingDiv._live = new ChunkedText(content, { lines: 12, chars: 1500 });
+    thinkingDiv._raw = '';
+    toggle.addEventListener('click', () => {
+      if (thinkingDiv.classList.contains('is-empty')) return;
       const expanded = !content.classList.contains('expanded');
+      // A finished block is formatted the first time it is opened.
+      if (expanded && !thinkingDiv.classList.contains('is-active') && !content.classList.contains('rendered')) {
+        this._fillThinking(content, thinkingDiv._raw);
+      }
       content.classList.toggle('expanded', expanded);
       toggle.classList.toggle('expanded', expanded);
       toggle.setAttribute('aria-expanded', String(expanded));
       thinkingDiv.dataset.userToggled = 'true';
     });
 
-    contentDiv.prepend(thinkingDiv);
+    contentDiv.appendChild(thinkingDiv);
     this._thinkingTimers.set(thinkingDiv, null);
     this._startThinkingClock(thinkingDiv);
     return thinkingDiv;
@@ -364,10 +378,15 @@ export class MessageRenderer {
     }
     const elapsed = Math.max(0, performance.now() - Number(thinkingDiv.dataset.startedAt || performance.now()));
     const duration = thinkingDiv.querySelector('.thinking-duration');
-    const next = `${(elapsed / 1000).toFixed(1)} 秒`;
+    const next = t('thinkingSeconds', { n: (elapsed / 1000).toFixed(1) });
     if (duration && duration.textContent !== next) duration.textContent = next;
     const timer = setTimeout(() => this._startThinkingClock(thinkingDiv), 250);
     this._thinkingTimers.set(thinkingDiv, timer);
+  }
+
+  /** Show a running thinking block before (or without) any reasoning text. */
+  startStreamingThinking(messageElement) {
+    this._ensureStreamingThinking(messageElement);
   }
 
   appendStreamingThinking(messageElement, delta) {
@@ -375,7 +394,8 @@ export class MessageRenderer {
     const thinkingDiv = this._ensureStreamingThinking(messageElement);
     const contentEl = thinkingDiv?.querySelector('.thinking-content');
     if (!contentEl) return;
-    contentEl.appendChild(document.createTextNode(delta));
+    thinkingDiv._raw += delta;
+    thinkingDiv._live.append(delta);
     // Reading scrollHeight forces layout. Follow live reasoning at a natural
     // cadence instead of forcing a synchronous layout on every transport frame.
     const now = performance.now();
@@ -386,55 +406,75 @@ export class MessageRenderer {
   }
 
   finishStreamingThinking(messageElement) {
-    const thinkingDiv = messageElement?.querySelector('.streaming-thinking');
-    if (!thinkingDiv || !thinkingDiv.classList.contains('is-active')) return;
+    const active = messageElement?.querySelectorAll('.streaming-thinking.is-active') || [];
+    for (const thinkingDiv of active) this._finishThinkingBlock(thinkingDiv);
+  }
+
+  _finishThinkingBlock(thinkingDiv) {
     thinkingDiv.classList.remove('is-active');
     const timer = this._thinkingTimers.get(thinkingDiv);
     if (timer) clearTimeout(timer);
     this._thinkingTimers.delete(thinkingDiv);
 
+    const toggle = thinkingDiv.querySelector('.thinking-toggle');
+    const content = thinkingDiv.querySelector('.thinking-content');
     const label = thinkingDiv.querySelector('.thinking-label-text');
-    if (label) label.textContent = '思考完成';
-    const startedAt = Number(thinkingDiv.dataset.startedAt || performance.now());
-    const elapsed = Math.max(0, performance.now() - startedAt);
     const duration = thinkingDiv.querySelector('.thinking-duration');
-    if (duration) duration.textContent = `${(elapsed / 1000).toFixed(1)} 秒`;
+    const startedAt = Number(thinkingDiv.dataset.startedAt || performance.now());
+    const seconds = Math.max(0, performance.now() - startedAt) / 1000;
+    if (duration) duration.textContent = t('thinkingSeconds', { n: seconds.toFixed(1) });
+
+    if (!String(thinkingDiv._raw || '').trim()) {
+      // The model reasoned but sent no readable text (withheld or encrypted).
+      thinkingDiv.classList.add('is-empty');
+      if (label) label.textContent = t('thinkingHidden');
+      toggle?.classList.remove('expanded');
+      toggle?.removeAttribute('aria-expanded');
+      content?.classList.remove('expanded');
+      return;
+    }
+    if (label) label.textContent = t('thinkingDone');
 
     // Collapse automatically when the answer starts, unless the user already
     // chose an expansion state while watching the live reasoning.
     if (thinkingDiv.dataset.userToggled !== 'true') {
-      const toggle = thinkingDiv.querySelector('.thinking-toggle');
-      const content = thinkingDiv.querySelector('.thinking-content');
       toggle?.classList.remove('expanded');
       toggle?.setAttribute('aria-expanded', 'false');
       content?.classList.remove('expanded');
+    } else if (content?.classList.contains('expanded')) {
+      // Kept open by the user: swap the raw stream for the formatted text.
+      this._fillThinking(content, thinkingDiv._raw);
     }
+  }
+
+  /** The text part that is receiving deltas, creating it when needed. */
+  _ensureStreamingText(contentDiv) {
+    const last = contentDiv.lastElementChild;
+    if (last?.classList.contains('streaming-text') && this._streams.has(last)) return last;
+    const textNode = document.createElement('div');
+    textNode.className = 'streaming-text';
+    contentDiv.appendChild(textNode);
+    this._streams.set(textNode, new StreamingMarkdown(textNode, {
+      render: renderMarkdown,
+      renderMath: (el) => this._renderMath(el),
+      hasMath: hasMathDelimiters,
+    }));
+    return textNode;
   }
 
   appendStreamingMessage(messageElement, delta) {
     if (!delta) return;
     const contentDiv = messageElement.querySelector('.message-content');
     if (!contentDiv) return;
-    let textNode = contentDiv.querySelector('.streaming-text');
-    if (!textNode) {
-      textNode = document.createElement('div');
-      textNode.className = 'streaming-text';
-      textNode.dataset.raw = '';
-      contentDiv.appendChild(textNode);
-    }
-    textNode.dataset.raw = (textNode.dataset.raw || '') + delta;
+    const textNode = this._ensureStreamingText(contentDiv);
+    const stream = this._streams.get(textNode);
+    stream.append(delta);
 
-    // app.js batches transport chunks into animation frames. Rendering the
-    // whole growing markdown document on every frame is still O(n²) for long
-    // answers. Keep raw text lossless and schedule one trailing paint.
-    const length = textNode.dataset.raw.length;
-    // Rendering Markdown is substantially more expensive than appending text.
-    // Keep transport fully lossless but cap visual paints to a natural cadence;
-    // the final message event always forces the authoritative full render.
-    const minInterval = document.visibilityState === 'hidden'
-      ? 240
-      : length > 100000 ? 160 : length > 40000 ? 90 : length > 12000 ? 48 : 24;
-    const wait = minInterval - (performance.now() - Number(textNode.dataset.lastPaintAt || 0));
+    // Painting is incremental (settled blocks are never rendered twice), so
+    // the cadence no longer has to slow down as the answer grows. A hidden
+    // tab still paints rarely; nothing is lost, the text is kept in memory.
+    const minInterval = document.visibilityState === 'hidden' ? 240 : 24;
+    const wait = minInterval - (performance.now() - (stream.lastPaintAt || 0));
     if (wait > 0) {
       if (!this._streamingPaintTimers.has(textNode)) {
         const timer = setTimeout(() => {
@@ -454,28 +494,22 @@ export class MessageRenderer {
       clearTimeout(timer);
       this._streamingPaintTimers.delete(textNode);
     }
-    textNode.dataset.lastPaintAt = String(performance.now());
-    let src = textNode.dataset.raw || '';
-    const fenceCount = (src.match(/^```/gm) || []).length;
-    if (fenceCount % 2 !== 0) src += '\n```';
+    const stream = this._streams.get(textNode);
+    if (!stream) return;
+    stream.lastPaintAt = performance.now();
+    stream.paint();
+  }
 
-    const stableEnd = findStableMarkdownEnd(src);
-    let stableEl = textNode.querySelector(':scope > .stream-stable');
-    let liveEl = textNode.querySelector(':scope > .stream-live');
-    if (!stableEl || !liveEl) {
-      textNode.replaceChildren();
-      stableEl = document.createElement('div');
-      stableEl.className = 'stream-stable';
-      liveEl = document.createElement('div');
-      liveEl.className = 'stream-live';
-      textNode.append(stableEl, liveEl);
-    }
-
-    if (Number(textNode.dataset.stableEnd || 0) !== stableEnd) {
-      stableEl.innerHTML = stableEnd > 0 ? renderMarkdown(src.slice(0, stableEnd)) : '';
-      textNode.dataset.stableEnd = String(stableEnd);
-    }
-    liveEl.innerHTML = renderMarkdown(src.slice(stableEnd));
+  /** Turn a streaming text part into its final DOM. Returns its source. */
+  _finishStreamingText(textNode) {
+    const timer = this._streamingPaintTimers.get(textNode);
+    if (timer) clearTimeout(timer);
+    this._streamingPaintTimers.delete(textNode);
+    const stream = this._streams.get(textNode);
+    if (!stream) return textNode.textContent || '';
+    this._streams.delete(textNode);
+    stream.finish();
+    return stream.raw;
   }
 
   finalizeStreamingMessage(messageElement, usage = null, thinking = '') {
@@ -483,26 +517,34 @@ export class MessageRenderer {
     const contentDiv = messageElement.querySelector('.message-content');
     if (contentDiv) {
       contentDiv.classList.remove('streaming');
-      const streamingText = contentDiv.querySelector('.streaming-text');
-      if (streamingText) {
-        const timer = this._streamingPaintTimers.get(streamingText);
-        if (timer) clearTimeout(timer);
-        this._streamingPaintTimers.delete(streamingText);
+      const streamed = [...contentDiv.querySelectorAll(':scope > .streaming-text')];
+      const liveThinking = [...contentDiv.querySelectorAll(':scope > .streaming-thinking')];
+      if (streamed.length > 0 || liveThinking.length > 0) {
+        // Everything on screen was rendered incrementally and is already
+        // final except the last unfinished block: finish that, keep the rest.
+        // Thinking blocks stay as they are, with their measured duration and
+        // whatever open/closed state the reader left them in.
+        for (const textNode of streamed) this._finishStreamingText(textNode);
+        // Reasoning that only arrived with the final message (no deltas seen).
+        if (thinking && liveThinking.length === 0) {
+          contentDiv.insertAdjacentHTML('afterbegin', this.renderThinkingBlock(thinking));
+        } else if (thinking && liveThinking.length === 1 && String(liveThinking[0]._raw || '').length < thinking.length) {
+          const block = liveThinking[0];
+          block._raw = thinking;
+          block.classList.remove('is-empty');
+          const content = block.querySelector('.thinking-content');
+          if (content?.classList.contains('expanded')) this._fillThinking(content, thinking);
+          else content?.classList.remove('rendered');
+        }
+      } else {
+        // Nothing was streamed into this element: render it in one go.
+        const rawText = contentDiv.textContent;
+        let html = '';
+        if (thinking) html += this.renderThinkingBlock(thinking);
+        html += renderMarkdown(rawText);
+        contentDiv.innerHTML = html;
+        this._renderMath(contentDiv);
       }
-      // Get the raw answer text without accidentally folding live reasoning
-      // into the final answer when a response contains thinking only.
-      const hasThinkingBlock = !!contentDiv.querySelector('.streaming-thinking');
-      const rawText = streamingText ? (streamingText.dataset.raw || streamingText.textContent) : hasThinkingBlock ? '' : contentDiv.textContent;
-      
-      // Rebuild with thinking block (if any) + markdown text
-      let html = '';
-      if (thinking) {
-        html += this.renderThinkingBlock(thinking);
-      }
-      html += renderMarkdown(rawText);
-      contentDiv.innerHTML = html;
-      // Render math after markdown is applied
-      this._renderMath(contentDiv);
     }
 
     // Add copy button after streaming finishes
@@ -553,13 +595,26 @@ export class MessageRenderer {
     if (!isHistory) this.scrollToBottom();
   }
 
+  // The answer as text: blocks separated by blank lines, without reasoning
+  // panels or code block toolbars.
+  _copyableText(content) {
+    const parts = [];
+    for (const child of content.children) {
+      if (child.classList.contains('thinking-block')) continue;
+      const code = child.classList.contains('code-block-wrapper') ? child.querySelector('pre code') : null;
+      const text = (code ? code.textContent : child.innerText || child.textContent || '').replace(/\s+$/, '');
+      if (text) parts.push(text);
+    }
+    return parts.join('\n\n');
+  }
+
   _setupCopyBtn(messageEl) {
     const btn = messageEl.querySelector('.message-copy-btn');
     if (!btn) return;
     btn.addEventListener('click', () => {
       const content = messageEl.querySelector('.message-content');
       if (!content) return;
-      const text = content.textContent;
+      const text = this._copyableText(content);
       // Fallback for non-HTTPS (LAN access)
       const copyText = (t) => {
         if (navigator.clipboard) return navigator.clipboard.writeText(t);
