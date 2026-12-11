@@ -21,7 +21,6 @@ import {
   selectTheme,
   refreshAutomaticTheme,
 } from './themes.js';
-import { createThemeEditor } from './theme-editor.js';
 import { FileBrowser, getFileIcon } from './file-browser.js';
 import { Launcher } from './launcher.js';
 import { t, applyDomTranslations, getLocalePreference, setLocalePreference, onLocaleChange, thinkingLevels } from './i18n.js';
@@ -4396,15 +4395,25 @@ function buildThemeGrid() {
   }
 }
 
-const themeEditor = createThemeEditor({
-  host: document.getElementById('theme-custom'),
-  notify: (message, kind = 'info') => showToast(message, kind, kind === 'error' ? 4200 : 2200),
-  onChange: () => {
-    refreshAppearanceControls();
-    buildThemeGrid();
-    scheduleAutomaticThemeRefresh();
-  },
-});
+// The editor is only needed inside Settings, so its code loads on first use.
+let themeEditor = { render() {}, close() {}, isEditing: () => false };
+let themeEditorLoading = null;
+function ensureThemeEditor() {
+  if (!themeEditorLoading) {
+    themeEditorLoading = import('./theme-editor.js').then((module) => {
+      themeEditor = module.createThemeEditor({
+        host: document.getElementById('theme-custom'),
+        notify: (message, kind = 'info') => showToast(message, kind, kind === 'error' ? 4200 : 2200),
+        onChange: () => {
+          refreshAppearanceControls();
+          buildThemeGrid();
+          scheduleAutomaticThemeRefresh();
+        },
+      });
+    }).catch(() => { themeEditorLoading = null; });
+  }
+  return themeEditorLoading;
+}
 
 appearanceModeSelect?.addEventListener('change', () => {
   themeEditor.close();
@@ -4423,7 +4432,7 @@ async function openSettings() {
   refreshAutomaticTheme();
   refreshAppearanceControls();
   buildThemeGrid();
-  themeEditor.render();
+  ensureThemeEditor().then(() => themeEditor.render());
   document.body.classList.add('settings-open');
   settingsPanel.classList.remove('hidden');
   settingsOverlay.classList.remove('hidden');
