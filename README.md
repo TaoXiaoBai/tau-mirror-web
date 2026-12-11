@@ -153,6 +153,16 @@ It is intentionally conservative: enabling it turns thinking off and remembers t
 
 Six built-in themes, and your own: **Settings → Appearance → New theme** starts from a built-in theme and lets you change a few colors, the chat text size and the fonts, with a live preview. Custom themes are kept in the browser and can be exported and imported as JSON. Theme colors are tokens defined in one file; see [docs/theming.md](docs/theming.md) for the token reference and the theme file format.
 
+### Git worktrees
+
+Folders that are checkouts of one git repository share a group in the session list, each under its branch. The branch icon on the group's header opens the worktree manager:
+
+- **Switch** to a worktree: Tau joins a session already running there, otherwise resumes the most recent one recorded there, otherwise starts a new one. Under `tau serve` each worktree gets its own Pi process, so several can work side by side.
+- **Create** one for a new branch (from the current commit or any starting point) or for an existing branch. It goes next to the repository (`<repo>-<branch>`) unless you give another folder.
+- **Remove** one. The folder is deleted; the branch, its commits and the sessions recorded there are kept. A worktree with uncommitted changes asks a second time, and one with a running session is refused.
+
+Only repositories that already have sessions, or the one the current session is in, can be managed this way.
+
 ### Git changes
 
 The branch icon in the header opens a read-only view of the working tree: changed files with their status, and a per-file diff against the last commit. The badge shows how many files changed and refreshes when a run finishes.
@@ -270,7 +280,7 @@ Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), same machi
 
 | | 1.1.0 | 2.x |
 |---|---:|---:|
-| First page load, bytes on the wire | 522.9 KB | 145.6 KB |
+| First page load, bytes on the wire | 522.9 KB | 148.9 KB |
 | Session list, repeat request | 205 ms | 10 ms |
 | Session list, first request after a restart | 1898 ms | 32 ms |
 | Search, rare term | 553 ms | ~210 ms |
@@ -279,7 +289,7 @@ Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), same machi
 | State snapshot with one 300 KB image in view | 596.2 KB | 196.3 KB |
 | Streaming a 1,047-character answer | 186 frames, 196.7 KB | 16 frames, 3.1 KB |
 
-The first-load figure is from 2.3.0; the other rows were measured on 2.0.0 and that code has not changed since. The very first session list after upgrading still parses every file once (about 1.5 s here) and then persists what it learned. Search now orders results newest-first, which costs a little when a common term fills the result cap immediately. The streaming row was measured against the bundled mock provider, which emits tokens faster than a real model; with a real model fewer deltas are merged per frame, while the saving from no longer resending the whole message with every token stays.
+The first-load figure is from 2.4.0; the other rows were measured on 2.0.0 and that code has not changed since. The very first session list after upgrading still parses every file once (about 1.5 s here) and then persists what it learned. Search now orders results newest-first, which costs a little when a common term fills the result cap immediately. The streaming row was measured against the bundled mock provider, which emits tokens faster than a real model; with a real model fewer deltas are merged per frame, while the saving from no longer resending the whole message with every token stays.
 
 Drawing a long answer while it streams, 2.1.0 against 2.2.0. Headless Chrome with the CPU slowed four times, the bundled mock provider sending about 5,000 characters a second, the view kept at the end of the conversation in both:
 
