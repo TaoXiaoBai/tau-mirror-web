@@ -102,6 +102,8 @@ Sessions that were opened but never given a prompt are stopped after ten minutes
 - Copy buttons and image paste / drop
 - Reasoning shown where it happened: live with a timer, folded once the answer starts, formatted when opened; also for models that send it inline as `<think>` tags or withhold its text
 - Tool cards
+- Past compactions marked in the history, with the summary the model continued from
+- Very long sessions: history loads a page at a time in both directions, and a session can be continued in a fresh file (`/tau-rollover`) without losing sight of the old one
 - Errors displayed directly in the conversation
 - Queued follow-up messages while Pi is working
 - Output-safe prompts and panels that dynamically leave room for the latest response
@@ -268,7 +270,7 @@ Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), same machi
 
 | | 1.1.0 | 2.x |
 |---|---:|---:|
-| First page load, bytes on the wire | 522.9 KB | 141.9 KB |
+| First page load, bytes on the wire | 522.9 KB | 145.6 KB |
 | Session list, repeat request | 205 ms | 10 ms |
 | Session list, first request after a restart | 1898 ms | 32 ms |
 | Search, rare term | 553 ms | ~210 ms |
@@ -277,7 +279,7 @@ Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), same machi
 | State snapshot with one 300 KB image in view | 596.2 KB | 196.3 KB |
 | Streaming a 1,047-character answer | 186 frames, 196.7 KB | 16 frames, 3.1 KB |
 
-The first-load figure is from 2.2.0; the other rows were measured on 2.0.0 and that code has not changed since. The very first session list after upgrading still parses every file once (about 1.5 s here) and then persists what it learned. Search now orders results newest-first, which costs a little when a common term fills the result cap immediately. The streaming row was measured against the bundled mock provider, which emits tokens faster than a real model; with a real model fewer deltas are merged per frame, while the saving from no longer resending the whole message with every token stays.
+The first-load figure is from 2.3.0; the other rows were measured on 2.0.0 and that code has not changed since. The very first session list after upgrading still parses every file once (about 1.5 s here) and then persists what it learned. Search now orders results newest-first, which costs a little when a common term fills the result cap immediately. The streaming row was measured against the bundled mock provider, which emits tokens faster than a real model; with a real model fewer deltas are merged per frame, while the saving from no longer resending the whole message with every token stays.
 
 Drawing a long answer while it streams, 2.1.0 against 2.2.0. Headless Chrome with the CPU slowed four times, the bundled mock provider sending about 5,000 characters a second, the view kept at the end of the conversation in both:
 
@@ -293,6 +295,25 @@ Drawing a long answer while it streams, 2.1.0 against 2.2.0. Headless Chrome wit
 | 45 KB of reasoning, then an answer: time spent in layout | 3.2 s | 0.75 s |
 
 These are single runs and move by 10–20% from one run to the next. Finished blocks are rendered once and never again, text that is still growing is laid out in chunks, and blocks that have scrolled away are skipped until they come back into view. What is left grows with the number of blocks in the answer, so a very long answer on a slow device still drops frames, and when a very large code block closes it is highlighted and laid out in one go (about half a second here for 1,500 lines at the slowed speed, the same as in 2.1.0). Without the slowdown, at about 20 KB per answer, neither version drops frames; the new one spends 28–56% less time in script and layout across the three cases.
+
+### Long sessions
+
+Pi keeps a whole session file in memory and walks all of it on every turn, so a session costs more the longer it gets, whatever interface is in front of it. Measured with Pi 1.9.0 on synthetic sessions (`scripts/gen-long-session.mjs`, about 13 KB a turn, a compaction every 60 turns), 7.8 GB of memory:
+
+| Session file | 26 MB (7M tokens) | 267 MB (70M) | 1.35 GB (355M) | 8.1 GB (2,130M) |
+|---|---:|---:|---:|---:|
+| Pi ready after start | 0.5 s | 1.6 s | 7.8 s | does not fit: killed at 5.9 GB |
+| Pi memory | 0.16 GB | 0.44 GB | 1.8 GB | n/a |
+| Next turn, until the first token | 0.25 s | 0.8 s | 4.6 s | n/a |
+| Continued in a fresh file: Pi ready / memory / first token | | | 0.4 s / 0.12 GB / 0.24 s | 1.0 s / 0.12–0.18 GB / 0.24 s |
+
+What Tau does about it:
+
+- **Continue in a fresh file.** After a compaction the model only sees the summary and what came after it. `/tau-rollover` writes a new session file that starts at that point and switches to it; Pi builds the same model context from it as from the original (checked with Pi's own `buildSessionContext` at three sizes). The old file is not modified, and scrolling up in the new session carries on into it. Past 256 MB the interface offers this by itself (`TAU_LONG_SESSION_MB` changes the size), and the hub asks before opening a file larger than 1 GB or than a quarter of the machine's memory (`TAU_HUB_LARGE_SESSION_MB`). Writing the new file took 1.4 s for the 8.1 GB session and produced 0.9 MB. A session with no compaction, or whose current branch does not run through its latest one, cannot be cut this way and says so.
+- **Nothing Tau does itself reads a whole file.** The session list took 24 s to appear with a 26 MB session in it and did not answer within five minutes with a 267 MB one (a rename was searched for by re-reading everything already passed on every block); it now takes 0.05–0.13 s at every size above, 0.1 s with the 8.1 GB file. A page of history takes 5–35 ms at any depth. The answer to "how full is the context", which Pi computes by walking the session, is kept until the session changes.
+- **The page stays light.** Older history is mounted in page-sized containers that the browser skips while they are off screen, and messages that arrive live are moved into such containers as they age. With 2,600 messages loaded, streaming another answer spent 0.16 s in layout instead of 0.93 s and drew 193 frames instead of 109. An entry is shown once: scrolling back used to repeat the newest sixty or so.
+
+Not solved: full-text search still reads every session file (0.6 s for 267 MB, 5–6 s for 1.35 GB, 13 s for 8.1 GB when nothing matches). A session opened without continuing it is as slow as the table says; that part is Pi's. Messages scrolled far out of view are skipped but stay in the page, so memory grows with how far back you have read.
 
 Reproduce:
 
