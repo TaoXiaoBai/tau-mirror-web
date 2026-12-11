@@ -7,31 +7,9 @@
   <link rel="icon" type="image/png" href="/icons/tau-192.png">
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
   <meta name="theme-color" content="#f5f3ef">
-  <script>
-    // Same theme + language bootstrap as the main UI, before first paint.
-    (function(){
-      var v=['night','dawn','midnight','clean','terracotta','sage'];
-      var dark=['night','dawn','midnight'];
-      var light=['clean','terracotta','sage'];
-      var saved=localStorage.getItem('tau-theme');
-      if(saved==='dark')saved='night';if(saved==='light')saved='terracotta';
-      var mode=localStorage.getItem('tau-appearance-mode')||(saved?'manual':'system');
-      var d=localStorage.getItem('tau-theme-dark');
-      var l=localStorage.getItem('tau-theme-light');
-      if(dark.indexOf(d)===-1)d='night';if(light.indexOf(l)===-1)l='terracotta';
-      var wantsDark=mode==='dark'||(mode==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme:dark)').matches)||(mode==='time'&&(new Date().getHours()>=19||new Date().getHours()<7));
-      var t=mode==='manual'&&v.indexOf(saved)!==-1?saved:(mode==='light'?l:(wantsDark?d:l));
-      document.documentElement.setAttribute('data-theme',t);
-      var pref=localStorage.getItem('tau-lang');
-      var zh=false;
-      if(pref==='zh')zh=true;
-      else if(pref!=='en'){
-        var langs=[].concat(navigator.languages||[],[navigator.language,navigator.userLanguage]).filter(Boolean);
-        zh=langs.some(function(l){return String(l).toLowerCase().indexOf('zh')===0;});
-      }
-      document.documentElement.lang=zh?'zh-CN':'en';
-    })();
-  </script>
+  <!-- Theme and language are applied before first paint. -->
+  <script src="/theme-boot.js"></script>
+  <link rel="stylesheet" href="/themes.css">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/tau2.css">
 </head>

@@ -14,7 +14,7 @@ import { ToolCardRenderer } from './tool-card.js';
 import { DialogHandler } from './dialogs.js';
 import { SessionSidebar } from './session-sidebar.js';
 import {
-  themes,
+  allThemes,
   getCurrentTheme,
   getAppearanceMode,
   setAppearanceMode,
@@ -55,6 +55,10 @@ const sidebar = new SessionSidebar(
 
 // UI elements
 const messageInput = document.getElementById('message-input');
+// Touch devices get the short placeholder; translation passes pick it up too.
+if (window.matchMedia?.('(pointer: coarse)').matches) {
+  messageInput.dataset.i18nPlaceholder = 'inputPlaceholderTouch';
+}
 const chatForm = document.getElementById('chat-form');
 const sendBtn = document.getElementById('send-btn');
 const abortBtn = document.getElementById('abort-btn');
@@ -113,7 +117,7 @@ if (langSelect) {
     if (messageInput && !historyResumeBar?.classList.contains('hidden')) {
       messageInput.placeholder = t('inputHistoryPlaceholder');
     } else if (messageInput) {
-      messageInput.placeholder = t('inputPlaceholder');
+      messageInput.placeholder = composerPlaceholder();
     }
   });
 }
@@ -1835,6 +1839,7 @@ const commands = [
   { icon: '📋', label: '导出 HTML', desc: '将当前会话保存为网页文件', action: () => rpcExportHtml() },
   { icon: '📊', label: '会话统计', desc: '查看消息、工具与上下文用量', action: () => showSessionStats() },
   { icon: '🌿', get label() { return t('forkAction'); }, get desc() { return t('forkActionDesc'); }, action: () => forkSession() },
+  { icon: '🔀', get label() { return t('gitChangesAction'); }, get desc() { return t('gitChangesActionDesc'); }, action: () => gitPanel.open() },
   { icon: '⬇️', label: '展开工具记录', desc: '展开本页所有工具调用', action: () => toolCardRenderer.expandAll() },
   { icon: '⬆️', label: '收起工具记录', desc: '收起本页所有工具调用', action: () => toolCardRenderer.collapseAll() },
 ];
@@ -3052,7 +3057,15 @@ sidebarOverlay.addEventListener('click', () => {
 const newSessionBtn = document.getElementById('new-session-btn');
 newSessionBtn.addEventListener('click', newSession);
 const hubHomeBtn = document.getElementById('hub-home-btn');
-if (hubHomeBtn && IN_HUB) hubHomeBtn.hidden = false;
+if (hubHomeBtn && IN_HUB) {
+  hubHomeBtn.hidden = false;
+  // One more button in the sidebar header leaves room for the short label only.
+  const search = document.getElementById('session-search-input');
+  if (search) {
+    search.dataset.i18nPlaceholder = 'searchSessionsAria';
+    search.placeholder = t('searchSessionsAria');
+  }
+}
 
 refreshSessionsBtn.addEventListener('click', () => {
   if (isMobile()) {
@@ -3192,6 +3205,11 @@ async function newSession() {
     newSessionBtn.disabled = false;
     newSessionBtn.removeAttribute('aria-busy');
   }
+}
+
+// Keyboard hints only help where there is a hardware keyboard.
+function composerPlaceholder() {
+  return t(window.matchMedia?.('(pointer: coarse)').matches ? 'inputPlaceholderTouch' : 'inputPlaceholder');
 }
 
 // Fork: branch into a new session that ends just before a chosen message,
@@ -3660,7 +3678,7 @@ function updateMirrorInputState() {
 
   if (viewingActiveSession) {
     messageInput.disabled = false;
-    messageInput.placeholder = '输入任务…  Enter 发送，Shift + Enter 换行';
+    messageInput.placeholder = composerPlaceholder();
     inputArea?.classList.remove('mirror-readonly');
   } else {
     messageInput.disabled = true;
@@ -4341,31 +4359,64 @@ function scheduleAutomaticThemeRefresh() {
 }
 
 function buildThemeGrid() {
-  themeGrid.innerHTML = '';
+  themeGrid.replaceChildren();
   const current = getCurrentTheme();
 
-  for (const [id, theme] of Object.entries(themes)) {
+  // Built-in themes first, then the user's own.
+  for (const theme of allThemes()) {
+    const id = theme.id;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.dataset.theme = id;
-    btn.className = `theme-swatch${current === id ? ' active' : ''}`;
+    btn.className = `theme-swatch${current === id ? ' active' : ''}${theme.builtIn ? '' : ' custom'}`;
     btn.setAttribute('aria-pressed', String(current === id));
-    const dots = (theme.colors || []).map(c =>
-      `<span class="swatch-dot" style="background:${c}"></span>`
-    ).join('');
-    btn.innerHTML = `<span class="swatch-colors">${dots}</span><span class="swatch-name">${theme.name}</span>`;
+    const colors = document.createElement('span');
+    colors.className = 'swatch-colors';
+    for (const color of theme.colors || []) {
+      const dot = document.createElement('span');
+      dot.className = 'swatch-dot';
+      dot.style.background = color;
+      colors.appendChild(dot);
+    }
+    const name = document.createElement('span');
+    name.className = 'swatch-name';
+    name.textContent = theme.name;
+    btn.append(colors, name);
     btn.title = t('useTheme', { name: theme.name });
     btn.addEventListener('click', () => {
+      themeEditor.close();
       selectTheme(id);
       refreshAppearanceControls();
       refreshThemeGridSelection();
       scheduleAutomaticThemeRefresh();
+      themeEditor.render();
     });
     themeGrid.appendChild(btn);
   }
 }
 
+// The editor is only needed inside Settings, so its code loads on first use.
+let themeEditor = { render() {}, close() {}, isEditing: () => false };
+let themeEditorLoading = null;
+function ensureThemeEditor() {
+  if (!themeEditorLoading) {
+    themeEditorLoading = import('./theme-editor.js').then((module) => {
+      themeEditor = module.createThemeEditor({
+        host: document.getElementById('theme-custom'),
+        notify: (message, kind = 'info') => showToast(message, kind, kind === 'error' ? 4200 : 2200),
+        onChange: () => {
+          refreshAppearanceControls();
+          buildThemeGrid();
+          scheduleAutomaticThemeRefresh();
+        },
+      });
+    }).catch(() => { themeEditorLoading = null; });
+  }
+  return themeEditorLoading;
+}
+
 appearanceModeSelect?.addEventListener('change', () => {
+  themeEditor.close();
   setAppearanceMode(appearanceModeSelect.value);
   refreshAppearanceControls();
   refreshThemeGridSelection();
@@ -4381,6 +4432,7 @@ async function openSettings() {
   refreshAutomaticTheme();
   refreshAppearanceControls();
   buildThemeGrid();
+  ensureThemeEditor().then(() => themeEditor.render());
   document.body.classList.add('settings-open');
   settingsPanel.classList.remove('hidden');
   settingsOverlay.classList.remove('hidden');
@@ -4427,6 +4479,8 @@ async function openSettings() {
 }
 
 function closeSettings() {
+  // An unsaved theme edit is only a preview; leaving settings discards it.
+  themeEditor.close();
   settingsPanel.classList.add('hidden');
   settingsOverlay.classList.add('hidden');
   document.body.classList.remove('settings-open');

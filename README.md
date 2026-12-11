@@ -146,6 +146,10 @@ It is intentionally conservative: enabling it turns thinking off and remembers t
 - Keep the full history available through paging instead of silently truncating it. Very long blocks in the live view are shortened with a **Load full content** button; images load on demand.
 - **Fork** from any earlier message (quick actions menu): Pi branches into a new session that keeps everything before that message and puts the message back in the composer.
 
+### Themes
+
+Six built-in themes, and your own: **Settings → Appearance → New theme** starts from a built-in theme and lets you change a few colors, the chat text size and the fonts, with a live preview. Custom themes are kept in the browser and can be exported and imported as JSON. Theme colors are tokens defined in one file; see [docs/theming.md](docs/theming.md) for the token reference and the theme file format.
+
 ### Git changes
 
 The branch icon in the header opens a read-only view of the working tree: changed files with their status, and a per-file diff against the last commit. The badge shows how many files changed and refreshes when a run finishes.
@@ -259,11 +263,11 @@ Tau loads the newest messages first and fetches older history on demand. This ke
 
 ## Performance
 
-Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), version 1.1.0 → 2.0.0, same machine:
+Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), same machine:
 
-| | 1.1.0 | 2.0.0 |
+| | 1.1.0 | 2.x |
 |---|---:|---:|
-| First page load, bytes on the wire | 522.9 KB | 127.2 KB |
+| First page load, bytes on the wire | 522.9 KB | 134.7 KB |
 | Session list, repeat request | 205 ms | 10 ms |
 | Session list, first request after a restart | 1898 ms | 32 ms |
 | Search, rare term | 553 ms | ~210 ms |
@@ -272,7 +276,7 @@ Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), version 1.
 | State snapshot with one 300 KB image in view | 596.2 KB | 196.3 KB |
 | Streaming a 1,047-character answer | 186 frames, 196.7 KB | 16 frames, 3.1 KB |
 
-The very first session list after upgrading still parses every file once (about 1.5 s here) and then persists what it learned. Search now orders results newest-first, which costs a little when a common term fills the result cap immediately. The streaming row was measured against the bundled mock provider, which emits tokens faster than a real model; with a real model fewer deltas are merged per frame, while the saving from no longer resending the whole message with every token stays.
+The first-load figure is from 2.1.0; the other rows were measured on 2.0.0 and that code has not changed since. The very first session list after upgrading still parses every file once (about 1.5 s here) and then persists what it learned. Search now orders results newest-first, which costs a little when a common term fills the result cap immediately. The streaming row was measured against the bundled mock provider, which emits tokens faster than a real model; with a real model fewer deltas are merged per frame, while the saving from no longer resending the whole message with every token stays.
 
 Reproduce:
 

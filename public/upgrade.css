@@ -3,30 +3,6 @@
  * Local edition for Pi — compact, readable, and intentionally quiet.
  * Kept separate from upstream style.css so the customization is easy to audit.
  */
-
-:root {
-  /* Human-factors dark palette: avoid pure black/white, preserve clear
-     luminance steps, and reserve chroma for interaction and status. */
-  --tau-surface: #23272c;
-  --tau-surface-hover: #2a2f35;
-  --tau-surface-strong: #272b30;
-  --tau-sidebar: #15181b;
-  --tau-chat: #1b1e22;
-  --tau-divider: #343940;
-  --tau-soft-shadow: 0 14px 42px rgba(0, 0, 0, 0.24);
-  /* Reading, composing, and utility panels have different ergonomic limits.
-     They grow fluidly on desktop instead of sharing the former fixed 900px. */
-  --tau-reading-width: clamp(900px, 64vw, 1180px);
-  --tau-composer-width: clamp(940px, 76vw, 1600px);
-  --tau-panel-width: clamp(940px, 72vw, 1440px);
-  --tau-readable-width: var(--tau-reading-width);
-  --tau-page-gutter: clamp(16px, 3vw, 58px);
-  --tau-settings-width: clamp(420px, 28vw, 520px);
-  --tau-content-track: var(--tau-reading-width);
-  --tau-resize-track-width: min(var(--tau-content-track), calc(100% - 2 * var(--tau-page-gutter)));
-  --sidebar-width: clamp(248px, 18vw, 304px);
-}
-
 :root.content-width-manual,
 body.content-width-manual {
   --tau-content-track: min(100%, var(--tau-content-width-manual));
@@ -39,149 +15,9 @@ body.content-width-manual {
    The former dark themes used near-white on flat gray/black plus weak gray
    controls. These palettes lower retinal contrast while making hierarchy and
    interactive state easier to identify without glow. */
-:root,
-:root[data-theme="night"] {
-  --bg-solid: #1b1e22;
-  --header-bg: #1d2024;
-  --sidebar-bg-mobile: #171a1e;
-  --bg-glass: #23272c;
-  --bg-glass-hover: #2a2f35;
-  --bg-glass-active: #30363d;
-  --bg-glass-strong: #272b30;
-  --bg-frosted: #202328;
-
-  --text-primary: #e2e5e9;
-  --text-secondary: #a8afb8;
-  --text-dim: #858d98;
-  --text-ghost: #545b64;
-
-  --accent: #4f78ad;
-  --accent-text: #9fc5f5;
-  --accent-subtle: rgba(130, 174, 232, 0.12);
-  --accent-glow: rgba(130, 174, 232, 0.16);
-
-  --user-bubble: #293441;
-  --user-bubble-text: #e5e9ee;
-  --user-bubble-border: none;
-  --tool-accent: #9c96cc;
-  --tool-accent-text: #b8b2e2;
-  --tool-bg: #24252e;
-  --thinking-accent: #6fa8b7;
-  --thinking-accent-text: #91c0cc;
-  --thinking-bg: #202a2d;
-
-  --border: #30353b;
-  --border-hover: #414850;
-  --border-bright: #545d67;
-  --success: #73b797;
-  --warning: #d1aa67;
-  --error: #d98787;
-
-  --tau-surface: #23272c;
-  --tau-surface-hover: #2a2f35;
-  --tau-surface-strong: #272b30;
-  --tau-sidebar: #15181b;
-  --tau-chat: #1b1e22;
-  --tau-divider: #343940;
-}
-
-:root[data-theme="dawn"] {
-  --bg-solid: #1b1d27;
-  --header-bg: #1d202b;
-  --sidebar-bg-mobile: #171923;
-  --bg-glass: #242733;
-  --bg-glass-hover: #2b2f3d;
-  --bg-glass-active: #323747;
-  --bg-glass-strong: #282c39;
-  --bg-frosted: #20232e;
-
-  --text-primary: #e4e5eb;
-  --text-secondary: #abb0c0;
-  --text-dim: #898fa1;
-  --text-ghost: #575d6d;
-  --accent: #6574aa;
-  --accent-text: #b2c0ec;
-  --accent-subtle: rgba(152, 169, 220, 0.13);
-  --accent-glow: rgba(152, 169, 220, 0.16);
-  --user-bubble: #30364a;
-  --user-bubble-text: #e8e9ef;
-  --tool-accent: #b09ac9;
-  --tool-accent-text: #c6b3db;
-  --tool-bg: #292633;
-  --thinking-accent: #79a9bd;
-  --thinking-accent-text: #9ac1d1;
-  --thinking-bg: #222c34;
-  --border: #343846;
-  --border-hover: #474c5e;
-  --border-bright: #5b6277;
-  --success: #78b69a;
-  --warning: #cfaa70;
-  --error: #d68b8e;
-
-  --tau-surface: #242733;
-  --tau-surface-hover: #2b2f3d;
-  --tau-surface-strong: #282c39;
-  --tau-sidebar: #161821;
-  --tau-chat: #1b1d27;
-  --tau-divider: #363a48;
-}
-
-:root[data-theme="midnight"] {
-  --bg-solid: #0d1014;
-  --header-bg: #111419;
-  --sidebar-bg-mobile: #0d1014;
-  --bg-glass: #171b21;
-  --bg-glass-hover: #1e232a;
-  --bg-glass-active: #252b33;
-  --bg-glass-strong: #1b2026;
-  --bg-frosted: #12161b;
-
-  --text-primary: #dce1e7;
-  --text-secondary: #9fa8b2;
-  --text-dim: #7f8994;
-  --text-ghost: #4d5660;
-  --accent: #4775a7;
-  --accent-text: #99bee6;
-  --accent-subtle: rgba(124, 168, 215, 0.12);
-  --accent-glow: rgba(124, 168, 215, 0.14);
-  --user-bubble: #202c38;
-  --user-bubble-text: #e0e5ea;
-  --tool-accent: #918abd;
-  --tool-accent-text: #aea8d2;
-  --tool-bg: #1a1922;
-  --thinking-accent: #6796a4;
-  --thinking-accent-text: #86b3bf;
-  --thinking-bg: #172124;
-  --border: #272d34;
-  --border-hover: #39414a;
-  --border-bright: #4c5661;
-  --success: #6eae91;
-  --warning: #c69f62;
-  --error: #cf8083;
-
-  --tau-surface: #171b21;
-  --tau-surface-hover: #1e232a;
-  --tau-surface-strong: #1b2026;
-  --tau-sidebar: #090c10;
-  --tau-chat: #0d1014;
-  --tau-divider: #292f36;
-}
-
-:root[data-theme="clean"],
-:root[data-theme="terracotta"],
-:root[data-theme="sage"] {
-  --tau-surface: rgba(0, 0, 0, 0.035);
-  --tau-surface-hover: rgba(0, 0, 0, 0.065);
-  --tau-surface-strong: rgba(255, 255, 255, 0.97);
-  --tau-sidebar: color-mix(in srgb, var(--bg-solid) 88%, #000 12%);
-  --tau-chat: var(--bg-solid);
-  --tau-divider: rgba(0, 0, 0, 0.085);
-  --tau-soft-shadow: 0 18px 54px rgba(40, 40, 50, 0.13);
-}
-
 html,
 body {
-  font-family: Inter, "SF Pro Text", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  font-family: var(--font-sans);
   letter-spacing: 0;
 }
 
@@ -252,10 +88,12 @@ textarea {
 .project-header {
   min-height: 28px;
   padding: 5px 8px;
-  color: var(--text-dim);
-  font-size: 11px;
+  color: var(--text-secondary);
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.02em;
+  /* Folder names are identifiers: show them as they are spelled. */
+  letter-spacing: 0;
+  text-transform: none;
 }
 
 .session-item {
@@ -1266,8 +1104,8 @@ textarea {
 }
 
 .message-content {
-  font-size: 15px;
-  line-height: 1.78;
+  font-size: var(--chat-font-size);
+  line-height: var(--chat-line-height);
 }
 
 .message.assistant .message-content {
@@ -1282,17 +1120,17 @@ textarea {
 
 .message.assistant .message-content h1 {
   margin-top: 22px;
-  font-size: 21px;
+  font-size: calc(var(--chat-font-size) * 1.4);
 }
 
 .message.assistant .message-content h2 {
   margin-top: 20px;
-  font-size: 18px;
+  font-size: calc(var(--chat-font-size) * 1.2);
 }
 
 .message.assistant .message-content h3 {
   margin-top: 16px;
-  font-size: 16px;
+  font-size: calc(var(--chat-font-size) * 16 / 15);
 }
 
 .message.assistant .message-content li {
@@ -1380,7 +1218,7 @@ textarea {
   border-radius: 5px;
   background: var(--tau-surface);
   color: var(--text-secondary);
-  font-family: "SF Mono", Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 9px;
 }
 
@@ -1454,7 +1292,7 @@ textarea {
 .thinking-duration {
   margin-left: auto;
   color: var(--text-dim);
-  font-family: "SF Mono", Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 9.5px;
   font-weight: 450;
   font-variant-numeric: tabular-nums;
@@ -1823,7 +1661,7 @@ textarea {
 
 #content-width-value {
   color: var(--text-secondary);
-  font-family: "SF Mono", Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   text-align: right;
   white-space: nowrap;
@@ -1867,8 +1705,10 @@ textarea {
   left: calc((100% + var(--tau-resize-track-width)) / 2);
 }
 
-.main:hover .conversation-resize-handle,
+/* The grips appear when the pointer reaches an edge (or a key focuses one),
+   not whenever it is somewhere over the conversation. */
 .conversation-resize-handle:hover,
+.conversation-resize-handle:focus-visible,
 body.resizing-conversation .conversation-resize-handle {
   opacity: 0.55;
 }
@@ -2163,7 +2003,7 @@ body.resizing-conversation #dialog-container .dialog {
   }
 
   .message-content {
-    font-size: 14.5px;
+    font-size: calc(var(--chat-font-size) - 0.5px);
     line-height: 1.72;
   }
 
@@ -2583,8 +2423,8 @@ body.resizing-conversation #dialog-container .dialog {
 }
 
 .message-content {
-  font-size: 15px;
-  line-height: 1.72;
+  font-size: var(--chat-font-size);
+  line-height: var(--chat-line-height);
 }
 
 .message.assistant .message-content {
@@ -3515,14 +3355,6 @@ body.resizing-conversation #dialog-container .dialog {
    Motion is event-driven and compositor-friendly: no idle loops, no animated
    layout dimensions, and no broad `transition: all`. Off-screen history keeps
    its real DOM/content but skips layout and paint until it approaches view. */
-:root {
-  --tau-motion-fast: 140ms;
-  --tau-motion-base: 220ms;
-  --tau-motion-slow: 320ms;
-  --tau-motion-out: cubic-bezier(.16, 1, .3, 1);
-  --tau-motion-inout: cubic-bezier(.65, 0, .35, 1);
-}
-
 .message.history,
 .tool-card.history {
   content-visibility: auto;

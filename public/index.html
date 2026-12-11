@@ -12,37 +12,9 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Tau">
   <meta name="theme-color" content="#f5f3ef">
-  <script>
-    // Apply theme + language BEFORE CSS/UI paint
-    (function(){
-      var v=['night','dawn','midnight','clean','terracotta','sage'];
-      var dark=['night','dawn','midnight'];
-      var light=['clean','terracotta','sage'];
-      var saved=localStorage.getItem('tau-theme');
-      if(saved==='dark')saved='night';if(saved==='light')saved='terracotta';
-      var mode=localStorage.getItem('tau-appearance-mode')||(saved?'manual':'system');
-      var d=localStorage.getItem('tau-theme-dark');
-      var l=localStorage.getItem('tau-theme-light');
-      if(dark.indexOf(d)===-1)d='night';if(light.indexOf(l)===-1)l='terracotta';
-      var wantsDark=mode==='dark'||(mode==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme:dark)').matches)||(mode==='time'&&(new Date().getHours()>=19||new Date().getHours()<7));
-      var t=mode==='manual'&&v.indexOf(saved)!==-1?saved:(mode==='light'?l:(wantsDark?d:l));
-      document.documentElement.setAttribute('data-theme',t);
-      var cw=parseInt(localStorage.getItem('tau-content-width')||'',10);
-      if(isFinite(cw)){
-        document.documentElement.style.setProperty('--tau-content-width-manual',Math.max(640,Math.min(2000,cw))+'px');
-        document.documentElement.classList.add('content-width-manual');
-      }
-      var pref=localStorage.getItem('tau-lang');
-      var zh=false;
-      if(pref==='zh')zh=true;
-      else if(pref!=='en'){
-        var langs=[].concat(navigator.languages||[],[navigator.language,navigator.userLanguage]).filter(Boolean);
-        zh=langs.some(function(l){return String(l).toLowerCase().indexOf('zh')===0;});
-      }
-      document.documentElement.lang=zh?'zh-CN':'en';
-      document.title=zh?'Pi 助手 · Tau':'Pi Assistant · Tau';
-    })();
-  </script>
+  <!-- Theme and language are applied before first paint. -->
+  <script src="theme-boot.js"></script>
+  <link rel="stylesheet" href="themes.css">
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="upgrade.css">
   <link rel="stylesheet" href="tau2.css">
@@ -286,6 +258,7 @@
           </div>
           <p class="settings-inline-hint" id="appearance-mode-hint" data-i18n="appearanceSystemHint">Uses your operating system light/dark setting.</p>
           <div class="theme-grid" id="theme-grid"></div>
+          <div class="theme-custom" id="theme-custom"></div>
           <div class="settings-row settings-row-stacked-mobile content-width-setting">
             <span class="settings-label" data-i18n="contentWidth">Content width</span>
             <div class="content-width-controls">

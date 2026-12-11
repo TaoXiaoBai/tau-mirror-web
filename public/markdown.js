@@ -4,6 +4,7 @@
  * links, unordered/ordered lists, blockquotes, horizontal rules, tables,
  * task lists, images, paragraphs.
  */
+import { t } from './i18n.js';
 
 export function renderMarkdown(text) {
   if (!text) return '';
@@ -107,7 +108,7 @@ export function renderMarkdown(text) {
       const block = codeBlocks[parseInt(codeMatch[1])];
       const langLabel = block.lang || 'code';
       html += `<div class="code-block-wrapper">`;
-      html += `<div class="code-block-header"><span>${escapeHtml(langLabel)}</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>`;
+      html += `<div class="code-block-header"><span>${escapeHtml(langLabel)}</span><button class="copy-btn" onclick="copyCode(this)">${escapeHtml(t('copyCode'))}</button></div>`;
       html += `<pre><code${block.lang ? ` data-lang="${escapeHtml(block.lang)}"` : ''}>${escapeHtml(block.code)}</code></pre></div>`;
       continue;
     }
@@ -356,10 +357,10 @@ window.copyCode = function(btn) {
   const codeBlock = btn.closest('.code-block-wrapper').querySelector('code');
   const text = codeBlock.textContent;
   navigator.clipboard.writeText(text).then(() => {
-    btn.textContent = 'Copied!';
+    btn.textContent = t('copiedCode');
     btn.classList.add('copied');
     setTimeout(() => {
-      btn.textContent = 'Copy';
+      btn.textContent = t('copyCode');
       btn.classList.remove('copied');
     }, 2000);
   });
