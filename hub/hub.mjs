@@ -25,6 +25,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { createStaticServer } from "../lib/static-assets.mjs";
 import { createFileMetaCache, listSessionProjects } from "../lib/session-scan.mjs";
 import { planRollover, rolloverSession } from "../lib/session-rollover.mjs";
+import { createHostGuard, parseAllowedHosts, refusedHostMessage } from "../lib/host-guard.mjs";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MAX_WS_MESSAGE = 12 * 1024 * 1024;
@@ -164,6 +165,20 @@ export function createHub(options = {}) {
   const idleMs = Math.max(0, Number(options.idleMinutes || 0)) * 60_000;
   const log = options.log || ((line) => console.log(line));
   const version = readPackageVersion();
+  // Answer only under a Host the hub expects (see lib/host-guard.mjs), with
+  // and without a token: on loopback there is no token to stop a website
+  // that points a name of its own at this machine.
+  const hostGuard = createHostGuard({ bindHost: host, allowed: parseAllowedHosts(options.allowedHosts, process.env.TAU_ALLOWED_HOSTS) });
+  const refusedHosts = new Set();
+  const hostIsExpected = (req) => {
+    if (hostGuard.allows(req.headers.host)) return true;
+    const shown = hostGuard.printable(req.headers.host);
+    if (refusedHosts.size < 20 && !refusedHosts.has(shown)) {
+      refusedHosts.add(shown);
+      log(`Refused a request addressed to "${shown}".${shown.startsWith("(") ? "" : ` If that is a name you use for this computer, start the hub with --allowed-host ${shown}`}`);
+    }
+    return false;
+  };
 
   const userHome = process.env.HOME || process.env.USERPROFILE || os.homedir();
   const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(userHome, ".pi", "agent");
@@ -299,7 +314,16 @@ export function createHub(options = {}) {
       if (DIALOG_METHODS.has(record.method)) {
         worker.dialogs.set(record.id, record);
         broadcastToWorkerClients(worker, { type: "event", event: record });
-      } else if (record.method === "notify") {
+      } else if (record.method === "notify" || record.method === "set_editor_text") {
+        broadcastToWorkerClients(worker, { type: "event", event: record });
+      } else if (record.method === "setWidget" || record.method === "setStatus" || record.method === "setTitle") {
+        // What an extension keeps on screen (a widget, a status line, the
+        // title). The latest of each is remembered so a tab that opens later
+        // shows it too; clearing one forgets it.
+        const key = record.method === "setWidget" ? `widget:${record.widgetKey}` : record.method === "setStatus" ? `status:${record.statusKey}` : "title";
+        const cleared = record.method === "setWidget" ? !Array.isArray(record.widgetLines) : record.method === "setStatus" ? !record.statusText : !record.title;
+        if (cleared) worker.surfaces.delete(key);
+        else if (worker.surfaces.size < 64 || worker.surfaces.has(key)) worker.surfaces.set(key, record);
         broadcastToWorkerClients(worker, { type: "event", event: record });
       }
     }
@@ -382,7 +406,7 @@ export function createHub(options = {}) {
       port: workerPort, pid: proc.pid, proc, secret, owned: true,
       cwd: workDir, sessionFile: resolvedSession, sessionName: null,
       state: "starting", startedAt: Date.now(), lastActiveAt: Date.now(),
-      clients: new Set(), dialogs: new Map(), stderrTail: "", exited: false,
+      clients: new Set(), dialogs: new Map(), surfaces: new Map(), stderrTail: "", exited: false,
       used: false, resumed: !!resolvedSession,
     };
     workers.set(workerPort, worker);
@@ -561,8 +585,8 @@ export function createHub(options = {}) {
       for (const item of pending.splice(0)) upstream.send(item.data, { binary: item.binary });
       // Dialogs that were raised while nobody was looking.
       if (owned) {
-        for (const dialog of target.dialogs.values()) {
-          if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ type: "event", event: dialog }));
+        for (const record of [...target.surfaces.values(), ...target.dialogs.values()]) {
+          if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify({ type: "event", event: record }));
         }
       }
     });
@@ -593,6 +617,9 @@ export function createHub(options = {}) {
             if (message.type === "extension_ui_response" && target.dialogs.has(message.id)) {
               target.dialogs.delete(message.id);
               writeToWorker(target, message);
+              // Other tabs showing the same question stop asking.
+              const { type: _type, ...answer } = message;
+              broadcastToWorkerClients(target, { type: "event", event: { type: "extension_ui_resolved", ...answer } });
               return;
             }
           } catch { /* relay as-is */ }
@@ -681,6 +708,11 @@ export function createHub(options = {}) {
 
   async function handleRequest(req, res) {
     setSecurityHeaders(res);
+    if (!hostIsExpected(req)) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(refusedHostMessage(hostGuard.printable(req.headers.host)));
+      return;
+    }
     const url = new URL(req.url || "/", "http://hub.local");
     const route = url.pathname;
     const wantsHtml = req.method === "GET" && String(req.headers.accept || "").includes("text/html");
@@ -760,7 +792,7 @@ export function createHub(options = {}) {
     const url = new URL(req.url || "/", "http://hub.local");
     const match = /^\/w\/(\d+)\/ws$/.exec(url.pathname);
     if (!match) return reject(404, "Not Found");
-    if (!sameOrigin(req)) return reject(403, "Forbidden");
+    if (!hostIsExpected(req) || !sameOrigin(req)) return reject(403, "Forbidden");
     if (!isAuthed(req)) return reject(401, "Unauthorized");
     const target = findTarget(Number(match[1]));
     if (!target) return reject(502, "Bad Gateway");

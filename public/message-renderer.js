@@ -198,6 +198,16 @@ export class MessageRenderer {
     copyBtn.setAttribute('aria-label', '复制消息');
     copyBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
     div.appendChild(copyBtn);
+    // Edit this message in place: the page listens for the event and asks Pi
+    // to branch the session from just before it.
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'message-edit-btn';
+    editBtn.title = t('editFromHere');
+    editBtn.setAttribute('aria-label', t('editFromHere'));
+    editBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+    editBtn.addEventListener('click', () => div.dispatchEvent(new CustomEvent('tau:edit-from-here', { bubbles: true })));
+    div.appendChild(editBtn);
     this._setupCopyBtn(div);
     this._append(div);
     if (isHistory) {

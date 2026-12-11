@@ -51,6 +51,8 @@ server.on("upgrade", (req, socket, head) => {
         emit({ type: "agent_settled" });
       } else if (message.type === "ask") {
         emit({ type: "extension_ui_request", id: "dialog-1", method: "confirm", title: "Proceed?" });
+      } else if (message.type === "surface") {
+        emit({ type: "extension_ui_request", id: `s-${Date.now()}-${Math.random()}`, ...message.record });
       } else {
         ws.send(JSON.stringify({ type: "echo", message }));
       }

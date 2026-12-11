@@ -1032,6 +1032,12 @@ function handleRPCEvent(event) {
       break;
     case 'agent_end':
       handleAgentEnd(event);
+      // In a session that has branches, the message just sent may be where
+      // one starts: learn its id and redraw the switches.
+      if (branchPoints.length > 0) setTimeout(() => void syncBranchInfo(), 250);
+      break;
+    case 'branch_failed':
+      showToast(`${t('branchFailed')}: ${humanizeError(event.error)}`, 'error', 5200);
       break;
     case 'message_start':
       handleMessageStart(event.message);
@@ -1073,6 +1079,15 @@ function handleRPCEvent(event) {
       break;
     case 'extension_ui_request':
       handleExtensionUIRequest(event);
+      break;
+    case 'extension_ui_resolved':
+      if (extensionSurfaceLoading) void extensionSurfaceLoading.then((surface) => surface.questionResolved(event));
+      break;
+    case 'tau_card':
+      if (event.card) void extensionSurface().then((surface) => surface.putCard(event.card));
+      break;
+    case 'tau_card_closed':
+      if (extensionSurfaceLoading) void extensionSurfaceLoading.then((surface) => surface.closeCard(event.id));
       break;
     case 'extension_error':
       showToast(`扩展出错：${humanizeError(event.error)}`, 'error', 5000);
@@ -1670,25 +1685,60 @@ function requestInlineDialog(method, options = {}) {
   });
 }
 
-function handleExtensionUIRequest(event) {
-  if (event.method !== 'notify') {
-    announce({ title: t('notifyDialogTitle'), body: String(event.title || event.message || ''), tag: 'tau-dialog' });
+// What extensions show: their questions and cards go into the conversation,
+// widgets, statuses and side cards into a panel. The module loads with the
+// first of them.
+let extensionSurfaceLoading = null;
+function extensionSurface() {
+  if (!extensionSurfaceLoading) {
+    extensionSurfaceLoading = import('./extension-cards.js').then(({ createExtensionSurface }) => createExtensionSurface({
+      mount: (node) => { messageRenderer.mountHistoryNode(node); },
+      respond: (id, answer) => wsClient.send({ type: 'extension_ui_response', id, ...answer }),
+      answerCard: async (cardId, value) => !!(await rpcCommand({ type: 'card_response', cardId, value }))?.success,
+      panel: document.getElementById('ext-panel'),
+      toggle: document.getElementById('ext-panel-toggle'),
+      badge: document.getElementById('ext-panel-badge'),
+      // A question needs to be seen: bring it into view.
+      onAttention: (node) => { messageRenderer.container.querySelector('.welcome')?.remove(); node.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); },
+    }));
   }
+  return extensionSurfaceLoading;
+}
+
+// After a snapshot: the cards extensions have open (none, nearly always),
+// and those that sit in the conversation go back in once it is redrawn.
+function syncExtensionCards(cards) {
+  if (!Array.isArray(cards)) return;
+  if (cards.length === 0 && !extensionSurfaceLoading) return;
+  void extensionSurface().then((surface) => { surface.syncCards(cards); surface.remount(); });
+}
+
+function handleExtensionUIRequest(event) {
+  const isQuestion = event.method === 'select' || event.method === 'confirm' || event.method === 'input' || event.method === 'editor';
+  if (isQuestion) announce({ title: t('notifyDialogTitle'), body: String(event.title || event.message || ''), tag: 'tau-dialog' });
   switch (event.method) {
     case 'select':
-      dialogHandler.showSelect(event);
-      break;
     case 'confirm':
-      dialogHandler.showConfirm(event);
-      break;
     case 'input':
-      dialogHandler.showInput(event);
-      break;
     case 'editor':
-      dialogHandler.showEditor(event);
+      void extensionSurface().then((surface) => surface.question(event));
       break;
     case 'notify':
       dialogHandler.showNotification(event);
+      break;
+    case 'setWidget':
+      void extensionSurface().then((surface) => surface.widget(event));
+      break;
+    case 'setStatus':
+      void extensionSurface().then((surface) => surface.status(event));
+      break;
+    case 'setTitle':
+      // The terminal title an extension asks for becomes the tab's.
+      originalTitle = String(event.title || '').trim() || t('title');
+      updateTabTitle();
+      break;
+    case 'set_editor_text':
+      if (typeof event.text === 'string') fillComposer(event.text);
       break;
     default:
       console.warn('[App] Unknown extension UI method:', event.method);
@@ -1721,7 +1771,31 @@ chatForm.addEventListener('submit', (e) => {
 
 // "/" commands and "@" file mentions. Registered before the Enter handler so
 // an open suggestion list takes the key.
-const composerAutocomplete = attachComposerAutocomplete(messageInput, { anchor: chatForm });
+const composerAutocomplete = attachComposerAutocomplete(messageInput, {
+  anchor: chatForm,
+  // "#": attach another session as context for the message being written.
+  sessions: {
+    search: async (query) => {
+      const needle = query.toLowerCase();
+      const found = [];
+      for (const project of sidebar?.projects || []) {
+        for (const session of project.sessions || []) {
+          if (!session.filePath || session.filePath === mirrorActiveSessionFile) continue;
+          const title = session.name || session.firstMessage || '';
+          if (!title || (needle && !title.toLowerCase().includes(needle))) continue;
+          found.push({ label: title.replace(/\s+/g, ' ').slice(0, 90), detail: [projectLabel(project), sidebar.formatTime(session.timestamp)].filter(Boolean).join(' · '), filePath: session.filePath, time: Date.parse(session.timestamp) || 0 });
+        }
+      }
+      return found.sort((a, b) => b.time - a.time).slice(0, 30);
+    },
+    pick: (item) => addSessionReference({ filePath: item.filePath, name: item.label }),
+  },
+});
+
+function projectLabel(project) {
+  const full = String(project?.path || project?.dirName || '');
+  return full.split(/[\\/]/).filter(Boolean).pop() || '';
+}
 
 messageInput.addEventListener('keydown', (e) => {
   // Enter sends, Shift+Enter inserts newline
@@ -1746,6 +1820,15 @@ const imageInput = document.getElementById('image-input');
 const imagePreviews = document.getElementById('image-previews');
 
 let pendingImages = [];     // { data: base64, mimeType }
+let pendingSessionRefs = []; // { filePath, name } — other sessions attached with "#"
+const MAX_SESSION_REFS = 5;
+
+function addSessionReference(reference) {
+  if (pendingSessionRefs.some((item) => item.filePath === reference.filePath)) return;
+  if (pendingSessionRefs.length >= MAX_SESSION_REFS) { showToast(t('refTooMany', { n: MAX_SESSION_REFS }), 'info', 3200); return; }
+  pendingSessionRefs.push(reference);
+  renderAttachmentPreviews();
+}
 let pendingFilePaths = [];  // { path, name, ext } — from file browser (populated by callback above)
 
 const MAX_IMAGE_DIM = 2048;
@@ -1838,9 +1921,24 @@ function makeRemoveBtn(onClick) {
 
 function renderAttachmentPreviews() {
   imagePreviews.innerHTML = '';
-  const hasAny = pendingImages.length > 0 || pendingFilePaths.length > 0;
+  const hasAny = pendingImages.length > 0 || pendingFilePaths.length > 0 || pendingSessionRefs.length > 0;
   if (!hasAny) { imagePreviews.classList.add('hidden'); return; }
   imagePreviews.classList.remove('hidden');
+
+  // Sessions attached with "#"
+  pendingSessionRefs.forEach((reference, i) => {
+    const el = document.createElement('div');
+    el.className = 'image-preview file-chip session-chip';
+    el.title = t('refChipTitle', { name: reference.name });
+    const icon = document.createElement('span');
+    icon.className = 'file-chip-icon';
+    icon.textContent = '#';
+    const label = document.createElement('span');
+    label.className = 'file-chip-name';
+    label.textContent = reference.name;
+    el.append(icon, label, makeRemoveBtn(() => { pendingSessionRefs.splice(i, 1); renderAttachmentPreviews(); }));
+    imagePreviews.appendChild(el);
+  });
 
   // Binary image chips
   pendingImages.forEach((img, i) => {
@@ -1922,7 +2020,11 @@ function queueLocalMessage(cmd, queue = 'stream') {
 }
 
 async function submitPrompt(cmd, { render = true } = {}) {
-  if (render) messageRenderer.renderUserMessage({ content: cmd.message, images: cmd.images });
+  if (render) {
+    for (const node of messagesContainer.querySelectorAll('.branch-switch.ahead')) node.remove();
+    for (const reference of cmd.references || []) messageRenderer.mountHistoryNode(renderSessionReference({ details: { name: reference.name } }));
+    messageRenderer.renderUserMessage({ content: cmd.message, images: cmd.images });
+  }
   const data = await rpcCommand(cmd);
   if (!data?.success) {
     if (render) showChatError(data?.error || t('messageSendFailed'));
@@ -1937,7 +2039,11 @@ async function submitPrompt(cmd, { render = true } = {}) {
 
 function sendMessage() {
   const message = messageInput.value.trim();
-  if (!message && pendingImages.length === 0) return;
+  if (!message && pendingImages.length === 0) {
+    // An attached session is context for a request, not a request.
+    if (pendingSessionRefs.length > 0) showToast(t('refNeedsText'), 'info', 3200);
+    return;
+  }
 
   messageInput.value = '';
   messageInput.style.height = 'auto';
@@ -1950,6 +2056,11 @@ function sendMessage() {
       return { type: 'image', data: img.data, mimeType: img.mimeType || 'image/png' };
     });
     pendingImages = [];
+  }
+
+  if (pendingSessionRefs.length > 0) {
+    cmd.references = pendingSessionRefs.map((reference) => ({ filePath: reference.filePath, name: reference.name }));
+    pendingSessionRefs = [];
   }
 
   pendingFilePaths = [];
@@ -3736,6 +3847,8 @@ function handleMirrorSync(data) {
   ) {
     console.log('[Mirror] Session unchanged on reconnect, skipping re-render');
     rememberSyncHint(data, entries);
+    if (Array.isArray(data.branches)) applyBranchPoints(data.branches);
+    syncExtensionCards(data.cards);
     updateCostDisplay();
     updateTokenUsage();
     updateUI();
@@ -3783,6 +3896,8 @@ function handleMirrorSync(data) {
   }
 
   rememberSyncHint(data, entries);
+  applyBranchPoints(data.branches);
+  syncExtensionCards(data.cards);
 
   updateCostDisplay();
   updateTokenUsage();
@@ -3979,7 +4094,131 @@ function mountHistoryPage(page, beforeNode, insert) {
   if (page.childElementCount === 0) return;
   insert(page, beforeNode);
   settleHistoryPage(page);
+  scheduleBranchMarkers();
 }
+
+// ── Branches inside one session ─────────────────────────────────────────
+// Editing an earlier message does not start a new session: Pi moves back to
+// just before it and the next message becomes another branch of the same
+// file. The page shows one branch at a time. Where the conversation splits,
+// a small switch sits above the message that differs; when standing at a
+// split with nothing sent yet, the branches ahead are listed at the end.
+let branchPoints = [];
+let branchMarkersQueued = false;
+
+function scheduleBranchMarkers() {
+  if (branchMarkersQueued || branchPoints.length === 0) return;
+  branchMarkersQueued = true;
+  requestAnimationFrame(() => { branchMarkersQueued = false; refreshBranchMarkers(); });
+}
+
+function applyBranchPoints(points) {
+  branchPoints = Array.isArray(points) ? points : [];
+  refreshBranchMarkers();
+}
+
+function branchButton(label, title, handler, className = '') {
+  const node = document.createElement('button');
+  node.type = 'button';
+  node.className = `branch-btn ${className}`.trim();
+  node.textContent = label;
+  if (title) { node.title = title; node.setAttribute('aria-label', title); }
+  node.addEventListener('click', handler);
+  return node;
+}
+
+function buildBranchSwitch(point) {
+  const bar = document.createElement('div');
+  bar.className = 'branch-switch';
+  bar.setAttribute('role', 'group');
+  const total = point.options.length;
+  if (point.active < 0) {
+    // Nothing chosen yet: offer each branch that continues from here.
+    bar.classList.add('ahead');
+    bar.setAttribute('aria-label', t('branchAhead', { n: total }));
+    const label = document.createElement('span');
+    label.className = 'branch-label';
+    label.textContent = t('branchAhead', { n: total });
+    bar.appendChild(label);
+    point.options.forEach((option, index) => {
+      bar.appendChild(branchButton(`${index + 1}. ${option.preview || t('branchNoText')}`, t('branchOpen', { text: option.preview || t('branchNoText') }), () => switchBranch(option), 'wide'));
+    });
+    return bar;
+  }
+  bar.setAttribute('aria-label', t('branchVersions', { n: total }));
+  const go = (offset) => {
+    const option = point.options[point.active + offset];
+    const button = branchButton(offset < 0 ? '\u2039' : '\u203a', option ? `${t(offset < 0 ? 'branchPrev' : 'branchNext')}: ${option.preview || t('branchNoText')}` : t(offset < 0 ? 'branchPrev' : 'branchNext'), () => option && switchBranch(option));
+    button.disabled = !option;
+    return button;
+  };
+  const count = document.createElement('span');
+  count.className = 'branch-count';
+  count.textContent = `${point.active + 1} / ${total}`;
+  count.title = t('branchVersions', { n: total });
+  bar.append(go(-1), count, go(1));
+  return bar;
+}
+
+function refreshBranchMarkers() {
+  for (const node of messagesContainer.querySelectorAll('.branch-switch')) node.remove();
+  if (branchPoints.length === 0 || !viewingActiveSession) return;
+  for (const point of branchPoints) {
+    if (!point?.options?.length) continue;
+    if (point.anchor) {
+      const anchor = messagesContainer.querySelector(`.message.user[data-entry-id="${CSS.escape(point.anchor)}"]`);
+      if (anchor) anchor.before(buildBranchSwitch(point));
+    } else {
+      messagesContainer.appendChild(buildBranchSwitch(point));
+    }
+  }
+}
+
+// Messages drawn while they were being sent have no entry id yet. Pi lists
+// the user messages of the current path; they line up from the end.
+async function syncBranchInfo() {
+  const result = await rpcCommand({ type: 'get_branches' });
+  if (!result?.success) return false;
+  const ids = result.data?.userMessages || [];
+  const elements = [...messagesContainer.querySelectorAll('.message.user')];
+  for (let e = elements.length - 1, i = ids.length - 1; e >= 0 && i >= 0; e--, i--) {
+    if (!elements[e].dataset.entryId) elements[e].dataset.entryId = ids[i];
+    else if (elements[e].dataset.entryId !== ids[i]) break;   // out of step: leave the rest alone
+  }
+  applyBranchPoints(result.data?.points);
+  return true;
+}
+
+async function switchBranch(option) {
+  if (state.isStreaming) { showToast(t('branchBusy'), 'info', 3200); return; }
+  const result = await rpcCommand({ type: 'switch_branch', entryId: option.leaf });
+  if (!result?.success) return;
+  // Pi answers with a fresh snapshot, which redraws the conversation.
+  if (result.data?.editing && result.data.text) fillComposer(result.data.text);
+}
+
+function fillComposer(text) {
+  messageInput.value = text;
+  messageInput.dispatchEvent(new Event('input', { bubbles: true }));
+  if (!isMobile()) messageInput.focus();
+}
+
+async function editFromMessage(messageEl) {
+  if (!viewingActiveSession) { showToast(t('branchOnlyActive'), 'info', 3200); return; }
+  if (state.isStreaming) { showToast(t('branchBusy'), 'info', 3200); return; }
+  if (!messageEl.dataset.entryId) await syncBranchInfo();
+  const entryId = messageEl.dataset.entryId;
+  if (!entryId) { showToast(t('branchUnknownMessage'), 'error', 4200); return; }
+  const result = await rpcCommand({ type: 'branch_from', entryId });
+  if (!result?.success) return;
+  fillComposer(result.data?.text || '');
+  showToast(t('branchEditing'), 'info', 4600);
+}
+
+messagesContainer.addEventListener('tau:edit-from-here', (event) => {
+  const messageEl = event.target?.closest?.('.message.user');
+  if (messageEl) void editFromMessage(messageEl);
+});
 
 // Skipping starts once the browser has drawn the page and knows its height;
 // see the same note on streamed blocks in stream-markdown.js.
@@ -4072,6 +4311,70 @@ function updateLongSessionNotice(data) {
 
 // A compaction in the session's past: where it happened, how large the
 // context was, and the summary the model continued from.
+// Another session attached with "#": a card with its name; the transcript
+// the model was given opens on demand.
+function renderSessionReference(entry) {
+  const details = entry.details || {};
+  const el = document.createElement('div');
+  el.className = 'system-message session-ref history';
+  const head = document.createElement('div');
+  head.className = 'session-ref-head';
+  const icon = document.createElement('span');
+  icon.className = 'session-ref-icon';
+  icon.setAttribute('aria-hidden', 'true');
+  icon.textContent = '#';
+  const copy = document.createElement('span');
+  copy.className = 'session-ref-copy';
+  const title = document.createElement('span');
+  title.className = 'session-ref-title';
+  title.textContent = t('refAttached', { name: details.name || t('untitledSession') });
+  copy.appendChild(title);
+  const facts = [Number.isFinite(details.messages) ? t('refMessages', { n: details.messages }) : '', details.truncated ? t('refShortened') : ''].filter(Boolean).join(' · ');
+  if (facts) {
+    const detail = document.createElement('span');
+    detail.className = 'session-ref-detail';
+    detail.textContent = facts;
+    copy.appendChild(detail);
+  }
+  head.append(icon, copy);
+  el.appendChild(head);
+  const text = typeof entry.content === 'string' ? entry.content : '';
+  if (text) {
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'compaction-summary-toggle';
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.textContent = t('refShow');
+    const body = document.createElement('pre');
+    body.className = 'session-ref-text';
+    body.hidden = true;
+    body.textContent = text;
+    let complete = !(entry.truncated && entry.fullRef);
+    toggle.addEventListener('click', async () => {
+      const open = body.hidden;
+      body.hidden = !open;
+      toggle.setAttribute('aria-expanded', String(open));
+      toggle.textContent = t(open ? 'refHide' : 'refShow');
+      // The snapshot carries only the beginning; the rest is fetched the
+      // first time the card is opened.
+      if (!open || complete) return;
+      complete = true;
+      try {
+        const res = await fetch(withBase(entry.fullRef));
+        const data = res.ok ? await res.json() : null;
+        if (typeof data?.entry?.content !== 'string') throw new Error('missing entry');
+        body.textContent = data.entry.content;
+      } catch {
+        complete = false;
+        showToast(t('loadFullFailed'), 'error', 3200);
+      }
+    });
+    head.appendChild(toggle);
+    el.appendChild(body);
+  }
+  return el;
+}
+
 function renderCompactionMarker(entry) {
   const el = document.createElement('div');
   el.className = 'system-message compaction-message compaction-done compaction-history history';
@@ -4165,7 +4468,7 @@ function renderSessionHistory(entries, options = {}) {
   // holds the newest entries, and the first page starts a little before the
   // end of the file. Each entry is rendered once.
   const messages = entries.filter((entry) => {
-    if (!((entry.type === 'message' && entry.message) || entry.type === 'compaction')) return false;
+    if (!((entry.type === 'message' && entry.message) || entry.type === 'compaction' || (entry.type === 'custom_message' && entry.customType === 'tau-session-ref'))) return false;
     if (options.known || typeof entry.id !== 'string') return true;
     if (renderedEntryIds.has(entry.id)) return false;
     renderedEntryIds.add(entry.id);
@@ -4202,6 +4505,10 @@ function renderSessionHistory(entries, options = {}) {
       messageRenderer.mountHistoryNode(renderCompactionMarker(entry));
       return;
     }
+    if (entry.type === 'custom_message') {
+      messageRenderer.mountHistoryNode(renderSessionReference(entry));
+      return;
+    }
     const msg = entry.message;
     if (msg.role === 'user') {
       const content = typeof msg.content === 'string'
@@ -4217,9 +4524,14 @@ function renderSessionHistory(entries, options = {}) {
       if (content || images.length > 0) {
         userCount++;
         const el = messageRenderer.renderUserMessage({ content: content || '', images: images.length > 0 ? images : undefined }, true);
+        if (typeof entry.id === 'string') el.dataset.entryId = entry.id;
         attachFullEntryLoader(entry, el, (full) => {
           const text = (full.message?.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
-          replaceRenderedMessage(el, () => messageRenderer.renderUserMessage({ content: text, images: images.length > 0 ? images : undefined }, true));
+          replaceRenderedMessage(el, () => {
+            const next = messageRenderer.renderUserMessage({ content: text, images: images.length > 0 ? images : undefined }, true);
+            if (typeof entry.id === 'string') next.dataset.entryId = entry.id;
+            return next;
+          });
         });
       }
       return;

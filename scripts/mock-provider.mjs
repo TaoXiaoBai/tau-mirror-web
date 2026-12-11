@@ -14,6 +14,8 @@
 //   INLINETHINK   reasoning inline as <think>…</think> at the start of the text
 //   INTERLEAVE    reasoning, text, reasoning again, then the answer
 //   FILEREF       an answer that refers to files: `src/app.ts:42`, README.md:3
+//   CONTEXT       an answer that lists the user messages the request contained,
+//                 so a test can see exactly what context the model was given
 import http from "node:http";
 
 const args = process.argv.slice(2);
@@ -91,6 +93,15 @@ const server = http.createServer(async (req, res) => {
   } else {
     if (count("THINK") > 0) {
       for (let i = 0; i < count("THINK"); i++) await stream(REASONING, "reasoning_content");
+    }
+    if (/\bCONTEXT\b/.test(lastText)) {
+      const text = (message) => (typeof message.content === "string" ? message.content : Array.isArray(message.content) ? message.content.map((b) => b.text || "").join(" ") : "");
+      const users = messages.filter((message) => message.role === "user").map((message) => text(message).replace(/\s+/g, " ").trim());
+      await stream(`Context: ${users.length} user messages, ${users.reduce((sum, item) => sum + item.length, 0)} characters.\n\n${users.map((item, index) => `${index + 1}. ${item.slice(0, 160)}`).join("\n")}\n`);
+      sse(res, chunk(id, model, {}, "stop", { prompt_tokens: 100, completion_tokens: 80, total_tokens: 180 }));
+      sse(res, "[DONE]");
+      res.end();
+      return;
     }
     if (/\bFILEREF\b/.test(lastText)) {
       await stream("The handler is in `src/app.ts:42`, and the range `src/app.ts:10-14` sets it up.\n\nSee also README.md:3 and `docs/missing.md`.\n\n");

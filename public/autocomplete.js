@@ -4,6 +4,8 @@
  *   /name   at the start of the message → slash commands of the session
  *           (extension commands, skills, prompt templates)
  *   @path   anywhere                    → files in the workspace
+ *   #text   anywhere                    → another session to attach as
+ *           context (the page supplies the list and takes the choice)
  *
  * The popup is a listbox controlled from the textarea: arrow keys move,
  * Enter or Tab accepts, Escape closes. Key handling runs in the capture
@@ -13,7 +15,7 @@ import { t } from './i18n.js';
 
 const COMMAND_TTL_MS = 30000;
 
-export function attachComposerAutocomplete(textarea, { anchor } = {}) {
+export function attachComposerAutocomplete(textarea, { anchor, sessions } = {}) {
   const popup = document.createElement('div');
   popup.className = 'composer-autocomplete hidden';
   popup.setAttribute('role', 'listbox');
@@ -59,6 +61,8 @@ export function attachComposerAutocomplete(textarea, { anchor } = {}) {
     if (command) return { kind: 'command', start: 0, end: caret, query: command[1] };
     const file = /(^|\s)@([^\s@]*)$/.exec(before);
     if (file) return { kind: 'file', start: caret - file[2].length - 1, end: caret, query: file[2] };
+    const session = sessions ? /(^|\s)#([^\s#]*)$/.exec(before) : null;
+    if (session) return { kind: 'session', start: caret - session[2].length - 1, end: caret, query: session[2] };
     return null;
   }
 
@@ -89,6 +93,15 @@ export function attachComposerAutocomplete(textarea, { anchor } = {}) {
         detail: item.description,
         insert: `/${item.name} `,
       }));
+    }
+    if (ctx.kind === 'session') {
+      try {
+        // Choosing one removes the "#…" that was typed; the page shows the
+        // attached session as a chip instead.
+        return (await sessions.search(ctx.query)).map((item) => ({ label: item.label, detail: item.detail, insert: '', onAccept: () => sessions.pick(item) }));
+      } catch {
+        return [];
+      }
     }
     try {
       const res = await fetch(`/api/files/find?q=${encodeURIComponent(ctx.query)}`);
@@ -124,7 +137,7 @@ export function attachComposerAutocomplete(textarea, { anchor } = {}) {
     popup.replaceChildren();
     const heading = document.createElement('div');
     heading.className = 'composer-ac-heading';
-    heading.textContent = ctx.kind === 'command' ? t('acCommands') : t('acFiles');
+    heading.textContent = ctx.kind === 'command' ? t('acCommands') : ctx.kind === 'session' ? t('acSessions') : t('acFiles');
     popup.appendChild(heading);
     items.forEach((item, index) => {
       const row = document.createElement('div');
@@ -162,6 +175,7 @@ export function attachComposerAutocomplete(textarea, { anchor } = {}) {
     textarea.setSelectionRange(caret, caret);
     close();
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    item.onAccept?.();
   }
 
   async function update() {

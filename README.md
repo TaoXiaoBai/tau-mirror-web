@@ -79,13 +79,14 @@ Inside Pi, `/tau-hub` prints the exact command for your installation. Then open 
 - **New session** starts Pi in any folder; **History** resumes a saved session. Each one is its own headless `pi --mode rpc` process, so they run at the same time.
 - Sessions keep running when the browser disconnects. Close the tab, come back later, or open the same session from your phone.
 - Pi terminals that already run the Tau extension show up in the same list.
-- Dialogs raised by extensions in a headless session (`confirm`, `select`, `input`) are answered in the browser.
+- Questions raised by extensions in a headless session (`select`, `confirm`, `input`, `editor`) appear as cards in the conversation and are answered there; widgets and status lines they set are in the extension panel. See [What extensions show](#what-extensions-show).
 
 | Option | Default | Description |
 |---|---:|---|
 | `--port` / `TAU_HUB_PORT` | `3000` | Port for the hub |
 | `--host` / `TAU_HUB_HOST` | `127.0.0.1` | Bind address |
 | `--token` / `TAU_HUB_TOKEN` | none on loopback | Access token. Required off loopback; generated and printed if you do not set one |
+| `--allowed-host` / `TAU_ALLOWED_HOSTS` | — | Another name the hub may be opened under, such as a domain or a tunnel (repeatable). See [Security](#security-and-network-access) |
 | `--pi-bin` / `TAU_PI_BIN` | `pi` | Pi executable, or the path to its `.js` entry |
 | `--pi-arg` | — | Extra argument for every Pi process (repeatable) |
 | `--idle-minutes` | `0` | Stop sessions idle with no browser attached for this long; `0` keeps them |
@@ -113,6 +114,8 @@ Sessions that were opened but never given a prompt are stopped after ten minutes
 - Syntax highlighting for code blocks, loaded per language on demand
 - `/` completes the session's slash commands (extension commands, skills, prompt templates) and runs them; `@` completes workspace file paths
 - Optional system notification when Pi finishes or needs an answer while the tab is in the background (**Settings → Conversation**)
+- **Edit from here**: the pencil on one of your messages takes the session back to just before it and puts its text in the composer. What you send becomes another branch of the same session; the earlier one is kept, and a `‹ 2 / 3 ›` switch above the message moves between the versions. Nothing is copied to a new session file (the **Fork** quick action still does that when you want a separate session). A branch made with `/tree` in the terminal shows up the same way. Images of the edited message are not put back in the composer.
+- **`#` attaches another session**: type `#` in the composer, pick a session, and its transcript goes along with your message as context (up to five). The model is given questions, answers, tool calls with short results and the latest compaction summary, shortened from the middle to about 24,000 characters (`TAU_SESSION_REF_MAX_CHARS`). In the conversation it is a small card that opens to show exactly what was sent. A session with a single message is not offered, as in the session list.
 
 ### Models and providers
 
@@ -182,6 +185,30 @@ The folder icon in the header opens the project's files (a side panel on wide sc
 
 Packages run code with your permissions, and skills tell the model what to run. Install only what you trust. If Pi has not marked the project as trusted, its project-level packages and skills are not loaded and the pane says so.
 
+### What extensions show
+
+Other Pi extensions can put things on the page.
+
+- **Questions.** Under `tau serve`, where there is no terminal, `ctx.ui.select / confirm / input / editor` appear as cards in the conversation. Several can be open at once, a time limit is shown counting down, and an answered card stays where it was with the answer on it. A second browser window shows the same question and is told when it has been answered. (In a Pi terminal those questions are asked by the terminal, as before.)
+- **Widgets and status lines** set with `ctx.ui.setWidget` and `ctx.ui.setStatus` under `tau serve` are listed in the extension panel; its button appears in the header while there is something to show. `setTitle` names the browser tab and `setEditorText` fills the composer.
+- **Cards of their own**, in any mode. An extension posts a card over Pi's shared event bus and gets the answer back the same way:
+
+```ts
+pi.events.emit("tau:card", {
+  id: "deploy",                       // letters, digits, . : _ -
+  title: "Deploy to production?",
+  body: "**3** services changed.",    // Markdown, rendered like a chat message
+  options: [{ value: "yes", label: "Deploy" }, { value: "no", label: "Not now" }],
+  // input: { placeholder: "reason", multiline: false },   // a text answer instead of, or beside, choices
+  placement: "conversation",          // or "side" for the extension panel
+  source: "deployer",                 // shown as "from deployer"
+});
+pi.events.on("tau:card:response", ({ id, value }) => { /* "yes" | "no" | typed text */ });
+pi.events.emit("tau:card:close", { id: "deploy" });
+```
+
+A card without `options` or `input` is a notice. Sending the same `id` again replaces the card; an answered card keeps its answer on screen until the extension replaces or closes it. Open cards are shown to windows that connect later, and at most 40 are kept.
+
 ### Git worktrees
 
 Folders that are checkouts of one git repository share a group in the session list, each under its branch. The branch icon on the group's header opens the worktree manager:
@@ -214,6 +241,8 @@ Tau can be configured with environment variables or the optional `tau` block in 
 | `TAU_DISABLED` | `0` | Set to `1` to disable automatic startup |
 | `TAU_USER` / `TAU_PASS` | empty | Enable HTTP Basic Authentication |
 | `TAU_UPLOAD_MAX_MB` | `200` | Largest file the page may upload |
+| `TAU_ALLOWED_HOSTS` | empty | Extra host names the page may be opened under, separated by commas (`*.example.com` for subdomains). Also `"allowedHosts"` in the `tau` block |
+| `TAU_SESSION_REF_MAX_CHARS` | `24000` | How much of a session attached with `#` is given to the model |
 
 Example:
 
@@ -259,6 +288,8 @@ If you bind to `0.0.0.0` or access Tau from another device:
 - Do not forward the port to the public internet without an additional secure proxy and authentication layer.
 - Treat the browser URL and QR code as access to your Pi session.
 
+**Allowed hosts.** Tau and the hub answer only when the request names an address they expect in its `Host` header: `localhost`, `127.0.0.1` and `[::1]` always; this machine's own addresses and host name when listening beyond loopback; and any name you list in `TAU_ALLOWED_HOSTS` (or `--allowed-host` for the hub). This is checked before the password or token, and also when there is none. It is what stops a website from reaching a Tau on your machine by pointing a domain of its own at `127.0.0.1` (DNS rebinding): such a request arrives under the website's name and gets a 403. If you open Tau through a domain, a tunnel or a reverse proxy (for example a Tailscale name), add that name, e.g. `TAU_ALLOWED_HOSTS=*.ts.net`; the 403 page shows the exact name to add. `TAU_ALLOWED_HOSTS=*` switches the check off.
+
 The hub has its own login. On loopback it needs none. On any other address it requires a token (`--token`, or one is generated and printed); the link it prints signs you in and sets an `HttpOnly` cookie. Hub-managed Pi processes listen on loopback only and reject requests that do not carry a per-session secret known only to the hub, so the hub's login cannot be bypassed by connecting to a session's port directly. The hub can start Pi in any folder you can read, so give its link only to people you would give a shell.
 
 Session file operations are restricted to `.jsonl` files inside Pi's sessions directory. Running sessions cannot be deleted. File browsing, previews, and native open actions are jailed to the active workspace. HTTP and WebSocket requests are origin-checked and size-limited.
@@ -291,6 +322,10 @@ The hub starts headless Pi processes, proxies `/w/<port>/…` to each one's Tau 
 - Close and reopen the browser tab.
 - If backend behavior changed, fully quit and restart Pi.
 
+### "This page was opened as …, which is not one of the addresses it expects"
+
+Tau refused the address in the browser's address bar. Add it to `TAU_ALLOWED_HOSTS` (or `--allowed-host` for `tau serve`) and restart; see [Security](#security-and-network-access).
+
 ### The browser cannot connect
 
 - Confirm Pi is running.
@@ -312,7 +347,7 @@ Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), same machi
 
 | | 1.1.0 | 2.x |
 |---|---:|---:|
-| First page load, bytes on the wire | 522.9 KB | 155.0 KB |
+| First page load, bytes on the wire | 522.9 KB | 159.9 KB |
 | Session list, repeat request | 205 ms | 10 ms |
 | Session list, first request after a restart | 1898 ms | 32 ms |
 | Search, rare term | 553 ms | ~210 ms |
@@ -321,7 +356,7 @@ Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), same machi
 | State snapshot with one 300 KB image in view | 596.2 KB | 196.3 KB |
 | Streaming a 1,047-character answer | 186 frames, 196.7 KB | 16 frames, 3.1 KB |
 
-The first-load figure is from 2.5.0 (the file viewer and the two settings panes added there load on first use, with their own styles and text); the other rows were measured on 2.0.0 and that code has not changed since. The very first session list after upgrading still parses every file once (about 1.5 s here) and then persists what it learned. Search now orders results newest-first, which costs a little when a common term fills the result cap immediately. The streaming row was measured against the bundled mock provider, which emits tokens faster than a real model; with a real model fewer deltas are merged per frame, while the saving from no longer resending the whole message with every token stays.
+The first-load figure is from 2.6.0 (the file viewer, the two settings panes and extension cards load on first use, with their own styles and text); the other rows were measured on 2.0.0 and that code has not changed since. The very first session list after upgrading still parses every file once (about 1.5 s here) and then persists what it learned. Search now orders results newest-first, which costs a little when a common term fills the result cap immediately. The streaming row was measured against the bundled mock provider, which emits tokens faster than a real model; with a real model fewer deltas are merged per frame, while the saving from no longer resending the whole message with every token stays.
 
 Drawing a long answer while it streams, 2.1.0 against 2.2.0. Headless Chrome with the CPU slowed four times, the bundled mock provider sending about 5,000 characters a second, the view kept at the end of the conversation in both:
 
