@@ -25,12 +25,16 @@ import { readSessionTail, readSessionTailSync } from "../lib/session-tail.mjs";
 import { rolloverSession } from "../lib/session-rollover.mjs";
 import { RAW_TYPES, fileKind, languageFor, parseRange, readTextPreview, safeUploadName } from "../lib/file-preview.mjs";
 import { docxPreview } from "../lib/docx-preview.mjs";
+import { createCardStore } from "../lib/extension-cards.mjs";
+import { createHostGuard, parseAllowedHosts, refusedHostMessage } from "../lib/host-guard.mjs";
+import { describeBranches } from "../lib/session-branches.mjs";
+import { DEFAULT_REFERENCE_CHARS, buildSessionReference, readSessionForReference } from "../lib/session-reference.mjs";
 import { createLoginSessions } from "../lib/provider-login.mjs";
 import { checkPackageSource, isInside, parseSkillFile, resourcePattern, skillFileContent, toggleEntries, togglePackageSkill, validSkillName } from "../lib/pi-packages.mjs";
 import { addWorktree, findRepo, listBranches, listWorktrees, removeWorktree, repoName, samePath as sameFolder, suggestWorktreePath } from "../lib/git-worktrees.mjs";
 
 // Load tau settings from ~/.pi/agent/settings.json (falls back to env vars)
-function loadTauSettings(): { port: number; host: string; autoStart: boolean; user: string; pass: string; authEnabled?: boolean; projectsDir?: string } {
+function loadTauSettings(): { port: number; host: string; autoStart: boolean; user: string; pass: string; authEnabled?: boolean; projectsDir?: string; allowedHosts: string[] } {
   let settings: any = {};
   try {
     const settingsPath = path.join(process.env.HOME || "~", ".pi/agent/settings.json");
@@ -48,6 +52,9 @@ function loadTauSettings(): { port: number; host: string; autoStart: boolean; us
     pass: process.env.TAU_PASS || settings.pass || "",
     authEnabled: settings.authEnabled,
     projectsDir: process.env.TAU_PROJECTS_DIR || settings.projectsDir,
+    // Extra names this page may be opened under (a domain, a tunnel, a
+    // reverse proxy), on top of loopback and this machine's own addresses.
+    allowedHosts: parseAllowedHosts(process.env.TAU_ALLOWED_HOSTS, settings.allowedHosts),
   };
 }
 
@@ -76,6 +83,21 @@ const MAX_FILE_PREVIEW = 8 * 1024 * 1024;
 const MAX_HTTP_BODY = 12 * 1024 * 1024;
 const MAX_WS_MESSAGE = 12 * 1024 * 1024;
 const IS_LOOPBACK_BIND = HOST === "127.0.0.1" || HOST === "::1" || HOST === "localhost";
+// Requests are answered only under a Host this server expects, which is what
+// stops a website from reaching it through the browser by pointing a name of
+// its own at this machine (DNS rebinding). This holds with and without a
+// password. Under the hub the check is the hub's: it is what browsers reach.
+const hostGuard = createHostGuard({ bindHost: HOST, allowed: TAU_SETTINGS.allowedHosts });
+const refusedHostsLogged = new Set<string>();
+function hostIsExpected(req: http.IncomingMessage): boolean {
+  if (HUB_WORKER || hostGuard.allows(req.headers.host)) return true;
+  const shown = hostGuard.printable(req.headers.host);
+  if (refusedHostsLogged.size < 20 && !refusedHostsLogged.has(shown)) {
+    refusedHostsLogged.add(shown);
+    console.warn(`[Mirror] Refused a request addressed to "${shown}".${shown.startsWith("(") ? "" : ` If that is a name you use for this computer, set TAU_ALLOWED_HOSTS=${shown}`}`);
+  }
+  return false;
+}
 if (HOST !== REQUESTED_HOST) {
   console.warn(`[Mirror] Refusing unauthenticated listener on ${REQUESTED_HOST}; using 127.0.0.1 instead`);
 }
@@ -846,6 +868,33 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // Move within the session's tree: to just before a user message (so it can
+  // be edited and sent again as a new branch of the same session), or to the
+  // end of another branch. Pi does the move; the page learns the new path
+  // from the snapshot sent when Pi reports it.
+  pi.registerCommand("tau-branch", {
+    description: "Move to another point of this session's tree, chosen in Tau",
+    handler: async (args, ctx) => {
+      const entryId = args.trim();
+      if (!entryId) return;
+      try {
+        await ctx.waitForIdle();
+        await ctx.navigateTree(entryId, { summarize: false });
+      } catch (e: any) {
+        console.error("[Mirror] Branch navigation failed:", e?.message || e);
+        ctx.ui.notify(`Tau: could not move within the session: ${e?.message || e}`, "error");
+        broadcast({ type: "event", event: { type: "branch_failed", error: String(e?.message || e) } });
+      }
+    },
+  });
+
+  // Also covers /tree used in the terminal: the page follows.
+  pi.on("session_tree" as any, async (_event: any, ctx: ExtensionContext) => {
+    latestCtx = ctx;
+    branchCache = null;
+    broadcastSessionSnapshot(ctx);
+  });
+
   // Session replacement is available only on a command context. The browser
   // asks the event context to queue this command, then reconnects after Pi has
   // rebound the selected historical session.
@@ -1602,8 +1651,47 @@ export default function (pi: ExtensionAPI) {
     sessionFile: string;
     message: string;
     images?: Array<{ type?: string; data: string; mimeType: string }>;
+    // Other sessions attached with "#": already read and shortened.
+    references?: SessionReference[];
     queuedAt: number;
   };
+
+  // ── "#": another session as context ───────────────────────────────────
+  // The transcript of the chosen session goes into this one as a custom
+  // message just before the user's own, so the model reads it as background
+  // and the page can show it as a small card instead of a wall of text.
+  const SESSION_REF_TYPE = "tau-session-ref";
+  const MAX_SESSION_REFERENCES = 5;
+  const SESSION_REF_MAX_CHARS = Math.max(2_000, Math.min(200_000, Number(process.env.TAU_SESSION_REF_MAX_CHARS) || DEFAULT_REFERENCE_CHARS));
+  type SessionReference = { content: string; details: { name: string; file: string; messages: number; truncated: boolean; chars: number } };
+
+  async function readSessionReferences(requested: any, currentSessionFile: string): Promise<SessionReference[]> {
+    const list = Array.isArray(requested) ? requested.slice(0, MAX_SESSION_REFERENCES) : [];
+    const out: SessionReference[] = [];
+    const seen = new Set<string>();
+    for (const item of list) {
+      const filePath = resolveAllowedSessionPath(String(item?.filePath || ""));
+      if (!filePath) throw new Error("A referenced session could not be found");
+      if (sessionPathsEqual(filePath, currentSessionFile)) throw new Error("A session cannot reference itself");
+      if (seen.has(filePath)) continue;
+      seen.add(filePath);
+      const read = await readSessionForReference(filePath);
+      const firstUser = read.entries.find((entry: any) => entry?.type === "message" && entry.message?.role === "user");
+      const firstText = typeof firstUser?.message?.content === "string"
+        ? firstUser.message.content
+        : Array.isArray(firstUser?.message?.content) ? firstUser.message.content.filter((b: any) => b?.type === "text").map((b: any) => b.text).join(" ") : "";
+      const name = String(read.name || sessionNameCache.get(sessionCacheKey(filePath))?.name || firstText || "").replace(/\s+/g, " ").trim().slice(0, 120);
+      const built = buildSessionReference(read.entries, { name, maxChars: SESSION_REF_MAX_CHARS, partial: read.partial });
+      out.push({ content: built.text, details: { name: name || "untitled session", file: path.basename(filePath), messages: built.messages, truncated: built.truncated, chars: built.text.length } });
+    }
+    return out;
+  }
+
+  function sendSessionReferences(references: SessionReference[] | undefined, deliverAs?: "steer" | "followUp") {
+    for (const reference of references || []) {
+      pi.sendMessage({ customType: SESSION_REF_TYPE, content: reference.content, display: true, details: reference.details }, deliverAs ? { deliverAs } : undefined);
+    }
+  }
   let compactionPromptQueue: QueuedPrompt[] = [];
   let pendingPromptConfirmations: QueuedPrompt[] = [];
   const promptConfirmationTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1891,8 +1979,10 @@ export default function (pi: ExtensionAPI) {
         broadcast({ type: "queued_prompt_failed", id: prompt.id, error: "Pi did not confirm the queued message" });
       }, 15000));
       if (!ctx.isIdle()) {
+        sendSessionReferences(prompt.references, "followUp");
         pi.sendUserMessage(content as any, { deliverAs: "followUp" });
       } else {
+        sendSessionReferences(prompt.references);
         pi.sendUserMessage(content as any);
       }
     } catch (error: any) {
@@ -1976,12 +2066,13 @@ export default function (pi: ExtensionAPI) {
     }, 40);
   }
 
-  function queuePromptDuringCompaction(command: any, ctx: ExtensionContext) {
+  function queuePromptDuringCompaction(command: any, ctx: ExtensionContext, references?: SessionReference[]) {
     const queued: QueuedPrompt = {
       id: String(command.clientMessageId || randomBytes(8).toString("hex")),
       sessionFile: ctx.sessionManager.getSessionFile() || "",
       message: String(command.message || ""),
       images: Array.isArray(command.images) ? command.images : undefined,
+      references: references?.length ? references : undefined,
       queuedAt: Date.now(),
     };
     compactionPromptQueue.push(queued);
@@ -2682,6 +2773,13 @@ export default function (pi: ExtensionAPI) {
   const MIN_INLINE_IMAGE_REF = 2048;
 
   function slimEntry(entry: any, refQuery: string, trimText: boolean): any {
+    // An attached session is shown as a card; its transcript is fetched
+    // only when the card is opened.
+    if (entry?.type === "custom_message" && entry.customType === SESSION_REF_TYPE) {
+      const text = typeof entry.content === "string" ? entry.content : "";
+      const PREVIEW = 400;
+      return text.length > PREVIEW ? { ...entry, content: text.slice(0, PREVIEW), truncated: true, fullRef: `/api/session-entry?${refQuery}` } : entry;
+    }
     if (entry?.type !== "message" || !entry.message || !Array.isArray(entry.message.content)) return entry;
     // Encrypted reasoning and signatures stay on the server.
     const leaned = leanMessage(entry.message);
@@ -2767,11 +2865,48 @@ export default function (pi: ExtensionAPI) {
     return null;
   }
 
+  // ── Cards from other extensions ───────────────────────────────────────
+  // An extension loaded next to Tau can put a card on the page (see
+  // lib/extension-cards.mjs for the three events). Open cards are kept here
+  // so a tab that connects later shows them too.
+  const cardStore = createCardStore({
+    onChange: (change: any) => broadcast({ type: "event", event: change.type === "card" ? { type: "tau_card", card: change.card } : { type: "tau_card_closed", id: change.id } }),
+  });
+  pi.events.on("tau:card", (card: any) => { cardStore.put(card); });
+  pi.events.on("tau:card:close", (payload: any) => { cardStore.close(typeof payload === "string" ? payload : payload?.id); });
+
+  // ── Branches inside one session ───────────────────────────────────────
+  // The conversation is the path from the root of the session's tree to its
+  // leaf. Most sessions are a single line and need none of this; once a
+  // message has been edited in place the file holds several branches, and
+  // everything the page is shown has to follow the current one.
+  let branchCache: { key: string; info: ReturnType<typeof describeBranches>; onPath: Set<string> | null; branch: any[] } | null = null;
+  function branchState(ctx: ExtensionContext) {
+    const sessions: any = ctx.sessionManager;
+    const entries = sessions.getEntries();
+    const leafId = sessions.getLeafId?.() ?? null;
+    const key = `${sessions.getSessionFile() || sessions.getSessionId()}|${entries.length}|${leafId}`;
+    if (branchCache?.key === key) return branchCache;
+    // The usual case, decided without building the tree: every entry is on
+    // the path.
+    const branch = sessions.getBranch();
+    const linear = leafId !== null && branch.length === entries.length;
+    const info = linear ? { path: [], hasBranches: false, points: [] } : describeBranches(entries, leafId);
+    branchCache = { key, info, onPath: info.hasBranches ? new Set(info.path) : null, branch };
+    return branchCache;
+  }
+
+  function branchPathIds(ctx: ExtensionContext): Set<string> {
+    return branchState(ctx).onPath || new Set((ctx.sessionManager.getBranch() as any[]).map((entry) => String(entry?.id)));
+  }
+
   function prepareSyncEntries(ctx: ExtensionContext) {
     // For very long sessions, only send the tail to avoid transmitting
     // tens of MB over WebSocket, which freezes both the server (JSON.stringify)
     // and the browser (JSON.parse + DOM rendering).
-    let entries = ctx.sessionManager.getEntries();
+    // getBranch() is the current path, which in a session without branches
+    // is every entry.
+    let entries = branchState(ctx).branch;
     const MAX_SYNC_ENTRIES = 80;
     if (entries.length > MAX_SYNC_ENTRIES) {
       entries = entries.slice(-MAX_SYNC_ENTRIES);
@@ -2809,6 +2944,10 @@ export default function (pi: ExtensionAPI) {
       compactionState: publicCompactionState(),
       contextUsage,
       planMode: planModeState,
+      // Where the conversation splits (empty for nearly every session).
+      branches: branchState(ctx).info.points,
+      cards: cardStore.list(),
+      leafId: (ctx.sessionManager as any).getLeafId?.() ?? null,
       entryCount: entries.length,
       entrySig: entrySignature(entries[entries.length - 1]),
     };
@@ -2816,7 +2955,7 @@ export default function (pi: ExtensionAPI) {
 
   // Slash commands available in this session (extension commands, skills
   // and prompt templates). Tau's own plumbing commands are not offered.
-  const INTERNAL_COMMANDS = new Set(["tau-new", "tau-resume", "tau-fork", "tau-reload-models", "tau", "tau-hub", "taustart", "taustop", "qr"]);
+  const INTERNAL_COMMANDS = new Set(["tau-new", "tau-resume", "tau-fork", "tau-branch", "tau-reload-models", "tau", "tau-hub", "taustart", "taustop", "qr"]);
 
   function listSlashCommands(): Array<{ name: string; description: string; source: string }> {
     try {
@@ -2922,8 +3061,19 @@ export default function (pi: ExtensionAPI) {
             sendTo(ws, error("prompt", "No context available"));
             break;
           }
+          // Sessions attached with "#" are read before anything is sent, so
+          // a missing one refuses the whole message instead of half of it.
+          let references: SessionReference[] = [];
+          if (Array.isArray(command.references) && command.references.length > 0) {
+            try {
+              references = await readSessionReferences(command.references, ctx.sessionManager.getSessionFile() || "");
+            } catch (referenceError: any) {
+              sendTo(ws, error("prompt", String(referenceError?.message || referenceError)));
+              break;
+            }
+          }
           if (compactionState.active) {
-            const queued = queuePromptDuringCompaction(command, ctx);
+            const queued = queuePromptDuringCompaction(command, ctx, references);
             sendTo(ws, success("prompt", { accepted: true, queued: true, queue: "compaction", messageId: queued.id }));
             break;
           }
@@ -2932,6 +3082,7 @@ export default function (pi: ExtensionAPI) {
             sessionFile: ctx.sessionManager.getSessionFile() || "",
             message: String(command.message || ""),
             images: Array.isArray(command.images) ? command.images : undefined,
+            references: references.length ? references : undefined,
             queuedAt: Date.now(),
           };
           const content = buildPromptContent(prompt);
@@ -2942,20 +3093,23 @@ export default function (pi: ExtensionAPI) {
           try {
             if (!ctx.isIdle()) {
               const behavior = command.streamingBehavior === "followUp" ? "followUp" : "steer";
+              sendSessionReferences(prompt.references, behavior);
               pi.sendUserMessage(asCommand ? prompt.message : content as any, { deliverAs: behavior, ...(asCommand ? { expandPromptTemplates: true } : {}) });
             } else if (asCommand) {
+              sendSessionReferences(prompt.references);
               pi.sendUserMessage(prompt.message, { expandPromptTemplates: true });
             } else {
+              sendSessionReferences(prompt.references);
               pi.sendUserMessage(content as any);
             }
-            sendTo(ws, success("prompt", { accepted: true, queued: false, messageId: prompt.id }));
+            sendTo(ws, success("prompt", { accepted: true, queued: false, messageId: prompt.id, references: references.map((reference) => reference.details) }));
           } catch (sendError: any) {
             // A manual compaction can begin between the state check and submit.
             // Queue this race instead of acknowledging a message Pi rejected.
             const message = String(sendError?.message || sendError);
             if (/compaction is in progress/i.test(message)) {
               startCompaction("manual", false);
-              const queued = queuePromptDuringCompaction(command, ctx);
+              const queued = queuePromptDuringCompaction(command, ctx, references);
               sendTo(ws, success("prompt", { accepted: true, queued: true, queue: "compaction", messageId: queued.id }));
             } else {
               sendTo(ws, error("prompt", message));
@@ -3123,6 +3277,74 @@ export default function (pi: ExtensionAPI) {
           broadcast({ type: "session_switch", action: "new", previousSessionFile: forkedFrom, switching: true });
           sendTo(ws, success("fork", { switching: true, previousSessionFile: forkedFrom, text: forkText }));
           pi.sendUserMessage(`/tau-fork ${forkEntry.id}`, { expandPromptTemplates: true });
+          break;
+        }
+
+        // Edit a message in place: the session moves to just before it, the
+        // text goes back to the composer, and what is sent next becomes a
+        // new branch of this session. "switch_branch" goes to the newest end
+        // of another branch.
+        case "branch_from":
+        case "switch_branch": {
+          const name = command.type;
+          if (!ctx) {
+            sendTo(ws, error(name, "No context available"));
+            break;
+          }
+          if (!ctx.isIdle()) {
+            sendTo(ws, error(name, "Pi is busy; wait until the current response finishes"));
+            break;
+          }
+          const sessions: any = ctx.sessionManager;
+          const targetId = String(command.entryId || "");
+          const target = /^[\w-]+$/.test(targetId) ? sessions.getEntry?.(targetId) : null;
+          if (!target) {
+            sendTo(ws, error(name, "That point is no longer in this session"));
+            break;
+          }
+          const isUser = target.type === "message" && target.message?.role === "user";
+          if (name === "branch_from" && (!isUser || !branchPathIds(ctx).has(targetId))) {
+            sendTo(ws, error(name, "That message cannot be edited from here"));
+            break;
+          }
+          // Pi treats a user message as "go to just before it"; its text is
+          // what the composer should hold afterwards.
+          let text = "";
+          if (isUser) {
+            const content = target.message.content;
+            text = typeof content === "string" ? content : Array.isArray(content) ? content.filter((b: any) => b?.type === "text").map((b: any) => b.text).join("") : "";
+          }
+          sendTo(ws, success(name, { text, editing: isUser }));
+          pi.sendUserMessage(`/tau-branch ${targetId}`, { expandPromptTemplates: true });
+          break;
+        }
+
+        // The answer to a card another extension posted.
+        case "card_response": {
+          const answered = cardStore.answer(String(command.cardId || ""), command.value);
+          if (!answered) {
+            sendTo(ws, error("card_response", "That card is not waiting for this answer"));
+            break;
+          }
+          safeRuntimeEmit("tau:card:response", answered);
+          sendTo(ws, success("card_response", { ok: true }));
+          break;
+        }
+
+        // The user messages of the current path with their entry ids (the
+        // page needs them for messages it drew while they were being sent),
+        // and where the conversation splits.
+        case "get_branches": {
+          if (!ctx) {
+            sendTo(ws, error("get_branches", "No context available"));
+            break;
+          }
+          const userMessages: string[] = [];
+          const branch = ctx.sessionManager.getBranch() as any[];
+          for (let i = branch.length - 1; i >= 0 && userMessages.length < 400; i--) {
+            if (branch[i]?.type === "message" && branch[i].message?.role === "user") userMessages.push(String(branch[i].id));
+          }
+          sendTo(ws, success("get_branches", { userMessages: userMessages.reverse(), points: branchState(ctx).info.points, leafId: (ctx.sessionManager as any).getLeafId?.() ?? null }));
           break;
         }
 
@@ -3777,6 +3999,13 @@ export default function (pi: ExtensionAPI) {
     setSecurityHeaders(res);
     let urlPath = req.url || "/";
 
+    // Before anything else, including the health check and the password.
+    if (!hostIsExpected(req)) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(refusedHostMessage(hostGuard.printable(req.headers.host)));
+      return;
+    }
+
     // A hub worker is reachable only through the hub.
     if (HUB_WORKER && !hasHubSecret(req)) {
       res.writeHead(403, { "Content-Type": "application/json" });
@@ -4013,7 +4242,9 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       if (urlPath.startsWith("/api/session-entry?")) {
         const refQuery = (req.url || "").split("?")[1]?.replace(/(^|&)block=\d+/g, "") || "";
         res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-        res.end(JSON.stringify({ entry: slimEntry(entry, refQuery, false) }));
+        // An attached session is asked for in full here; everything else
+        // keeps its images as references.
+        res.end(JSON.stringify({ entry: entry.type === "custom_message" ? entry : slimEntry(entry, refQuery, false) }));
         return;
       }
       const block = entry.message?.content?.[Number(params.get("block"))];
@@ -4141,12 +4372,20 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       const limitRaw = sessionUrl.searchParams.get("limit");
       const before = beforeRaw === null ? undefined : Number(beforeRaw);
       const limit = Math.max(20, Math.min(200, Number(limitRaw) || 120));
+      const pageDir = decodeURIComponent(sessionMatch[1]);
+      const pageFile = decodeURIComponent(sessionMatch[2]);
+      // The live session with branches in it: only the current path is shown.
+      let onPath: Set<string> | null = null;
+      if (latestCtx && sessionPathsEqual(latestCtx.sessionManager.getSessionFile(), path.join(SESSIONS_DIR, pageDir, pageFile))) {
+        try { onPath = branchState(latestCtx).onPath; } catch {}
+      }
       serveSessionFilePage(
         res,
-        decodeURIComponent(sessionMatch[1]),
-        decodeURIComponent(sessionMatch[2]),
+        pageDir,
+        pageFile,
         Number.isFinite(before) ? before : undefined,
         limit,
+        onPath,
       );
       return;
     }
@@ -4521,6 +4760,7 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     file: string,
     before: number | undefined,
     limit: number,
+    onPath: Set<string> | null = null,
   ) {
     const candidate = path.join(SESSIONS_DIR, dirName, file);
     const filePath = resolveAllowedSessionPath(candidate);
@@ -4534,13 +4774,19 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     let fd: number | null = null;
     try {
       const stat = fs.statSync(filePath);
-      const end = Math.max(0, Math.min(stat.size, before ?? stat.size));
+      let end = Math.max(0, Math.min(stat.size, before ?? stat.size));
       const blockSize = 64 * 1024;
+      fd = fs.openSync(filePath, "r");
+      let entries: any[] = [];
+      let cursor = 0;
+      // When only one branch is shown, a stretch of the file can belong
+      // entirely to other branches; keep reading back until something of
+      // this one turns up (bounded, so a request cannot scan without end).
+      for (let round = 0; round < 400; round++) {
       let pos = end;
       const chunks: Buffer[] = [];
       let totalBytes = 0;
       let newlineCount = 0;
-      fd = fs.openSync(filePath, "r");
 
       // One extra newline is needed because the first line in a backwards-read
       // buffer may be partial. Single huge JSONL entries are still supported.
@@ -4579,15 +4825,19 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       }
 
       const selected = lines.slice(-limit);
-      const entries: any[] = [];
+      entries = [];
       const refBase = `dir=${encodeURIComponent(dirName)}&file=${encodeURIComponent(file)}`;
       for (const line of selected) {
         try {
           const entry = JSON.parse(line.text);
+          if (onPath && typeof entry?.id === "string" && !onPath.has(entry.id)) continue;
           entries.push(slimEntry(entry, `${refBase}&offset=${line.start}&entry=${encodeURIComponent(String(entry?.id || ""))}`, false));
         } catch {}
       }
-      const cursor = selected.length > 0 ? selected[0].start : 0;
+      cursor = selected.length > 0 ? selected[0].start : 0;
+      if (!onPath || entries.length > 0 || cursor === 0) break;
+      end = cursor;
+      }
       res.writeHead(200, {
         "Content-Type": "application/json",
         "Cache-Control": "no-store",
@@ -5601,7 +5851,7 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE, perMessageDeflate: false });
 
     server.on("upgrade", (request, socket, head) => {
-      if (!requestHasSameOrigin(request)) {
+      if (!hostIsExpected(request) || !requestHasSameOrigin(request)) {
         socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         socket.destroy();
         return;
@@ -5803,7 +6053,9 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       mirrorUrl = `http://${localIp}:${port}`;
       tailscaleUrl = tailscaleIp ? `http://${tailscaleIp}:${port}` : "";
       console.log(`[Mirror] Tau mirror server running on ${mirrorUrl}${tailscaleUrl ? `  •  Tailscale: ${tailscaleUrl}` : ""}`);
-      ctx.ui.setStatus("mirror", `Mirror: ${localIp}:${port}${tailscaleIp ? ` • TS: ${tailscaleIp}:${port}` : ""}`);
+      // A line for the terminal's status bar. Under the hub there is no
+      // terminal, and the page would only be shown its own address.
+      if (!HUB_WORKER) ctx.ui.setStatus("mirror", `Mirror: ${localIp}:${port}${tailscaleIp ? ` • TS: ${tailscaleIp}:${port}` : ""}`);
 
       // Register this instance
       const sessionFile = ctx.sessionManager.getSessionFile() || "";

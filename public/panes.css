@@ -184,3 +184,43 @@ body:has(#file-sidebar:not(.collapsed)) .file-viewer { right: 260px; width: min(
   .pkg-confirm-text { text-align: left; }
 }
 
+
+/* ── What extensions show ────────────────────────────────────────────── */
+.ext-card { width: 100%; max-width: var(--tau-reading-width); margin: 8px auto; padding: 12px 14px; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 10px; background: var(--tau-surface); flex: 0 0 auto; text-align: left; }
+.ext-card.is-done { border-left-color: var(--border); }
+.ext-card-kicker { font-size: 11.5px; color: var(--text-dim); margin-bottom: 2px; }
+.ext-card-title { font-size: 14px; font-weight: 600; color: var(--text-primary); overflow-wrap: anywhere; }
+.ext-card-text { margin: 4px 0 0; font-size: 13px; line-height: 1.55; color: var(--text-secondary); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ext-card-body { margin-top: 6px; font-size: 13.5px; }
+.ext-card-body > :first-child { margin-top: 0; } .ext-card-body > :last-child { margin-bottom: 0; }
+.ext-card-timer { margin-top: 6px; font-size: 12px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.ext-card-controls { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; margin-top: 10px; }
+.ext-options { display: flex; flex-direction: column; align-items: stretch; gap: 6px; flex: 1 0 100%; }
+.ext-actions { display: flex; gap: 8px; flex: 1 0 100%; }
+.ext-btn { min-height: 30px; padding: 5px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--tau-surface-strong); color: var(--text-primary); font: inherit; font-size: 13px; cursor: pointer; }
+.ext-btn:hover:not(:disabled) { background: var(--tau-surface-hover); }
+.ext-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ext-btn:disabled { opacity: 0.55; cursor: default; }
+.ext-btn.primary { border-color: transparent; background: var(--accent); color: var(--on-accent, #fff); }
+.ext-btn.ext-option { text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.ext-field { flex: 1 0 100%; width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--tau-chat); color: var(--text-primary); font: inherit; font-size: 13.5px; line-height: 1.5; }
+textarea.ext-field { resize: vertical; font-family: var(--font-mono); font-size: 12.5px; }
+.ext-field:focus { outline: none; border-color: var(--accent); }
+.ext-card-outcome { margin-top: 6px; font-size: 13px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.ext-card.is-timeout .ext-card-outcome, .ext-card.is-cancelled .ext-card-outcome { color: var(--text-dim); }
+
+.ext-panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(340px, 100vw); z-index: 115; display: flex; flex-direction: column; border-left: 1px solid var(--border); background: var(--bg-solid, var(--tau-chat)); box-shadow: var(--shadow-lg); }
+.ext-panel[hidden] { display: none; }
+.ext-panel-head { display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 8px 10px 8px 16px; border-bottom: 1px solid var(--border); }
+.ext-panel-title { font-size: 14px; font-weight: 650; color: var(--text-primary); }
+.ext-panel-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 14px 20px; }
+.ext-panel-body .ext-card { margin: 0 0 10px; }
+.ext-panel-heading { margin: 14px 0 6px; font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+.ext-panel-heading:first-child { margin-top: 0; }
+.ext-panel-empty { margin: 8px 0; font-size: 13px; color: var(--text-dim); }
+.ext-widget { margin-bottom: 8px; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.ext-widget-key { padding: 4px 10px; font-size: 11.5px; color: var(--text-dim); border-bottom: 1px solid var(--border); background: var(--tau-surface); }
+.ext-widget-lines { margin: 0; padding: 8px 10px; max-height: 240px; overflow: auto; font-family: var(--font-mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-primary); }
+.ext-status-list { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; margin: 0; font-size: 12.5px; }
+.ext-status-list dt { color: var(--text-dim); } .ext-status-list dd { margin: 0; color: var(--text-primary); overflow-wrap: anywhere; }
+@media (max-width: 768px) { .ext-panel { width: 100vw; border-left: 0; } .ext-btn { min-height: 36px; } }

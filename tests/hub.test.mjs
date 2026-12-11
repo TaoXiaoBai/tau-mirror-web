@@ -249,6 +249,46 @@ test("extension dialogs reach the browser and answers go back to Pi", async () =
     const answered = await ws.next((m) => m.type === "dialog_answered");
     assert.equal(answered.record.confirmed, true);
     assert.equal((await request(port, "/hub/workers")).json.workers[0].dialogs, 0);
+    // The other tab is told, so it stops showing the question.
+    const resolved = await late.next((m) => m.type === "event" && m.event?.type === "extension_ui_resolved");
+    assert.deepEqual([resolved.event.id, resolved.event.confirmed], ["dialog-1", true]);
+    ws.close();
+    late.close();
+  });
+});
+
+test("widgets, statuses and the title an extension sets are relayed, and remembered for tabs that open later", async () => {
+  await withHub({}, async ({ port, project }) => {
+    const workerPort = (await post(port, "/hub/workers", { cwd: project })).json.port;
+    const ws = await openSocket(port, `/w/${workerPort}/ws`);
+    const surface = (record) => ws.send(JSON.stringify({ type: "surface", record }));
+    const seen = (method, key) => ws.next((m) => m.type === "event" && m.event?.method === method && (key === undefined || m.event.widgetKey === key || m.event.statusKey === key));
+
+    surface({ method: "setWidget", widgetKey: "todo", widgetLines: ["1. first", "2. second"], widgetPlacement: "aboveEditor" });
+    assert.deepEqual((await seen("setWidget", "todo")).event.widgetLines, ["1. first", "2. second"]);
+    surface({ method: "setStatus", statusKey: "build", statusText: "building…" });
+    await seen("setStatus", "build");
+    surface({ method: "setStatus", statusKey: "gone", statusText: "soon cleared" });
+    await seen("setStatus", "gone");
+    surface({ method: "setStatus", statusKey: "gone" });
+    await seen("setStatus", "gone");
+    surface({ method: "setWidget", widgetKey: "todo", widgetLines: ["1. first (done)"] });
+    await seen("setWidget", "todo");
+    surface({ method: "setTitle", title: "pi - project" });
+    await seen("setTitle");
+    surface({ method: "set_editor_text", text: "prefilled" });
+    assert.equal((await seen("set_editor_text")).event.text, "prefilled");
+
+    // A new tab gets the latest of each kept thing, once; not what was
+    // cleared, and not the one-off editor text.
+    const late = await openSocket(port, `/w/${workerPort}/ws`);
+    const replayed = [];
+    for (let i = 0; i < 3; i++) replayed.push((await late.next((m) => m.type === "event" && m.event?.type === "extension_ui_request")).event);
+    assert.deepEqual(replayed.map((event) => [event.method, event.widgetKey || event.statusKey || event.title, event.widgetLines?.[0] || event.statusText || ""]).sort(), [
+      ["setStatus", "build", "building…"],
+      ["setTitle", "pi - project", ""],
+      ["setWidget", "todo", "1. first (done)"],
+    ]);
     ws.close();
     late.close();
   });
@@ -309,5 +349,38 @@ test("lists folders for the new-session picker", async () => {
     assert.ok(listing.directories.includes("project"));
     assert.ok(!listing.directories.includes(".hidden"));
     assert.equal((await request(port, `/hub/dirs?path=${encodeURIComponent(path.join(home, "nope"))}`)).status, 400);
+  });
+});
+
+test("requests under a name the hub does not expect are refused, with or without a token", async () => {
+  const rebound = { headers: { Host: "evil.example:3000", Origin: "http://evil.example:3000" } };
+  await withHub({}, async ({ port, project }) => {
+    // The same origin as its Host, as a rebinding page would be: still refused.
+    for (const route of ["/", "/hub/health", "/hub/workers", "/app.js"]) {
+      const refused = await request(port, route, rebound);
+      assert.equal(refused.status, 403, route);
+      assert.match(refused.text, /opened as "evil\.example"/);
+      assert.match(refused.headers["content-type"], /^text\/plain/);
+    }
+    assert.equal((await request(port, "/hub/workers", { method: "POST", headers: { ...rebound.headers, "Content-Type": "application/json" }, body: { cwd: project } })).status, 403);
+    assert.equal((await request(port, "/hub/workers")).json.workers.length, 0, "nothing was started");
+    // What a browser on this machine sends keeps working.
+    for (const host of ["localhost:3000", `127.0.0.1:${port}`, "[::1]:3000"]) assert.equal((await request(port, "/hub/health", { headers: { Host: host } })).status, 200, host);
+    assert.equal((await request(port, "/hub/health", { headers: { Host: "192.168.1.50" } })).status, 403, "another machine's address is not this hub's when it listens on loopback");
+
+    const workerPort = (await post(port, "/hub/workers", { cwd: project })).json.port;
+    await assert.rejects(openSocket(port, `/w/${workerPort}/ws`, { headers: { Host: "evil.example" }, origin: "http://evil.example" }), /403/);
+    assert.equal((await request(port, `/w/${workerPort}/api/health`, rebound)).status, 403);
+    (await openSocket(port, `/w/${workerPort}/ws`)).close();
+  });
+  await withHub({ token: "secret-token" }, async ({ port }) => {
+    assert.equal((await request(port, "/hub/health", rebound)).status, 403);
+    assert.equal((await request(port, "/?token=secret-token", rebound)).status, 403, "the token does not make another name acceptable");
+  });
+  // A name the user listed is accepted, as are its subdomains when written with a wildcard.
+  await withHub({ allowedHosts: ["tau.example.com", "*.ts.net"] }, async ({ port }) => {
+    assert.equal((await request(port, "/hub/health", { headers: { Host: "tau.example.com" } })).status, 200);
+    assert.equal((await request(port, "/hub/health", { headers: { Host: "box.tailnet.ts.net:443" } })).status, 200);
+    assert.equal((await request(port, "/hub/health", { headers: { Host: "other.example.com" } })).status, 403);
   });
 });

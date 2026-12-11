@@ -22,6 +22,9 @@ Options:
   --host <addr>         Address to bind (default 127.0.0.1, env TAU_HUB_HOST)
   --token <secret>      Access token (env TAU_HUB_TOKEN). Required for a
                         non-loopback --host; one is generated if omitted.
+  --allowed-host <name> Another name the hub may be opened under, such as a
+                        domain or a tunnel (repeatable, env TAU_ALLOWED_HOSTS).
+                        Loopback and this machine's own addresses always work.
   --pi-bin <path>       Pi executable or its .js entry (default "pi", env TAU_PI_BIN)
   --pi-arg <arg>        Extra argument passed to every Pi process (repeatable)
   --idle-minutes <n>    Stop sessions that are idle with no browser attached
@@ -31,7 +34,7 @@ Options:
 `;
 
 function parseArgs(argv) {
-  const options = { piArgs: [] };
+  const options = { piArgs: [], allowedHosts: [] };
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -44,6 +47,7 @@ function parseArgs(argv) {
       case "--port": options.port = Number(next()); break;
       case "--host": options.host = next(); break;
       case "--token": options.token = next(); break;
+      case "--allowed-host": options.allowedHosts.push(next()); break;
       case "--pi-bin": options.piBin = next(); break;
       case "--pi-arg": options.piArgs.push(next()); break;
       case "--idle-minutes": options.idleMinutes = Number(next()); break;
@@ -84,6 +88,7 @@ async function serve(options) {
     piBin: options.piBin,
     piArgs: options.piArgs,
     idleMinutes: options.idleMinutes,
+    allowedHosts: options.allowedHosts,
   });
   const address = await hub.start();
   const shownHost = loopback ? "localhost" : (host === "0.0.0.0" || host === "::" ? lanAddress() || host : host);

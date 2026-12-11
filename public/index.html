@@ -128,6 +128,10 @@
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7"/><path d="M18 11.5c0 3-3.5 3.5-12 4"/></svg>
               <span class="git-badge" id="git-badge" hidden aria-hidden="true"></span>
             </button>
+            <button class="icon-btn" id="ext-panel-toggle" title="Extension panel" aria-label="Extension panel" aria-expanded="false" hidden>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
+              <span class="git-badge" id="ext-panel-badge" aria-hidden="true"></span>
+            </button>
             <button class="icon-btn" id="file-sidebar-toggle" title="Project files" aria-label="Open files" data-i18n-title="projectFiles" data-i18n-aria="openFiles">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
             </button>
@@ -237,6 +241,15 @@
       <div class="file-list" id="file-list"></div>
     </div>
   </div>
+
+  <!-- What extensions keep on screen: side cards, widgets, statuses -->
+  <aside class="ext-panel" id="ext-panel" hidden>
+    <div class="ext-panel-head">
+      <span class="ext-panel-title">Extensions</span>
+      <button class="icon-btn ext-panel-close" type="button" aria-label="Close" data-i18n-aria="close"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
+    </div>
+    <div class="ext-panel-body"></div>
+  </aside>
 
   <!-- File viewer -->
   <aside class="file-viewer" id="file-viewer" hidden tabindex="-1"></aside>
