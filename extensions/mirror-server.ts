@@ -16,13 +16,14 @@ import * as http from "node:http";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import QRCode from "qrcode";
 import { createStaticServer } from "../lib/static-assets.mjs";
 import { createFileMetaCache, mapLimit, readSessionHead, compileSearchQuery, searchSessionFile } from "../lib/session-scan.mjs";
 import { leanMessage, leanAssistantEvent } from "../lib/slim-message.mjs";
 import { readSessionTail, readSessionTailSync } from "../lib/session-tail.mjs";
 import { rolloverSession } from "../lib/session-rollover.mjs";
+import { addWorktree, findRepo, listBranches, listWorktrees, removeWorktree, repoName, samePath as sameFolder, suggestWorktreePath } from "../lib/git-worktrees.mjs";
 
 // Load tau settings from ~/.pi/agent/settings.json (falls back to env vars)
 function loadTauSettings(): { port: number; host: string; autoStart: boolean; user: string; pass: string; authEnabled?: boolean; projectsDir?: string } {
@@ -4008,6 +4009,13 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       return;
     }
 
+    // Git worktrees: list, add, remove, and the session to open in one
+    if (((urlPath === "/api/git/worktrees" || urlPath.startsWith("/api/git/worktrees?")) && (req.method === "GET" || req.method === "POST")) ||
+        ((urlPath === "/api/git/worktrees/remove" || urlPath === "/api/git/worktrees/session") && req.method === "POST")) {
+      await handleWorktreeRequest(req, res, urlPath);
+      return;
+    }
+
     // Git: changed files and per-file diff for the Changes panel
     if (urlPath === "/api/git/status" && req.method === "GET") {
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -4120,8 +4128,13 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
             const fakeWs = {
               readyState: WebSocket.OPEN,
               send: (data: string) => {
+                // A command may announce something to its socket before it
+                // answers (resume_session sends session_switch first). The
+                // HTTP caller is waiting for the answer.
+                const message = JSON.parse(data);
+                if (message?.type === "session_switch") return;
                 clearTimeout(timer);
-                resolve(JSON.parse(data));
+                resolve(message);
               },
             } as any;
             void handleCommand(fakeWs, command);
@@ -4412,7 +4425,10 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
         // The directory name encodes the cwd lossily ("-" stands for both "/"
         // and a literal dash). Prefer the cwd recorded in the session header.
         const recordedCwd = sessions.find((session) => typeof session.cwd === "string" && session.cwd)?.cwd;
-        return sessions.length > 0 ? { path: recordedCwd || decodedPath, dirName: dir.name, sessions } : null;
+        if (sessions.length === 0) return null;
+        const projectPath = recordedCwd || decodedPath;
+        knownProjectDirs.add(projectPath);
+        return { path: projectPath, dirName: dir.name, sessions, repo: projectRepo(projectPath) };
       });
 
       const projects = projectResults.filter(Boolean) as any[];
@@ -4572,6 +4588,126 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     "venv", ".venv", "env", ".env.local",
     ".pi", "coverage", ".nyc_output", ".parcel-cache",
   ]);
+
+  // ── Git worktrees ─────────────────────────────────────────────────────
+  // Folders that have sessions; a worktree request must name a repository
+  // one of them (or the current workspace) belongs to.
+  const knownProjectDirs = new Set<string>();
+
+  /** Which repository and checkout a project folder is, for grouping the session list. */
+  function projectRepo(dir: string): { id: string; name: string; root: string; branch: string | null; main: boolean } | null {
+    const repo = findRepo(dir);
+    return repo ? { id: repo.commonDir, name: repoName(repo.commonDir), root: repo.root, branch: repo.branch, main: !repo.linked } : null;
+  }
+
+  function knownRepoDir(requested: string | null | undefined): string | null {
+    const fallback = workspaceRoot();
+    if (!requested) return findRepo(fallback) ? fallback : null;
+    const repo = findRepo(String(requested));
+    if (!repo) return null;
+    for (const dir of [fallback, ...knownProjectDirs]) {
+      const known = findRepo(dir);
+      if (known && sameFolder(known.commonDir, repo.commonDir)) return repo.root;
+    }
+    return null;
+  }
+
+  function piSessionDirFor(cwd: string): string {
+    // Same naming as Pi's getDefaultSessionDir().
+    return path.join(SESSIONS_DIR, `--${path.resolve(cwd).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`);
+  }
+
+  async function worktreeOverview(dir: string) {
+    const worktrees = await listWorktrees(dir);
+    if (worktrees.length === 0) return null;
+    const here = findRepo(workspaceRoot());
+    const running = getRunningInstances();
+    const main = worktrees[0].path;
+    return {
+      repo: { id: findRepo(main)?.commonDir || main, name: path.basename(main), root: main },
+      // Where a new worktree goes unless a path is given: this prefix plus the branch name.
+      pathPrefix: suggestWorktreePath(main, "x").slice(0, -1),
+      branches: await listBranches(main),
+      worktrees: worktrees.filter((worktree) => !worktree.bare).map((worktree) => ({
+        ...worktree,
+        current: !!here && sameFolder(here.root, worktree.path),
+        live: running.filter((instance) => instance.cwd && sameFolder(findRepo(instance.cwd)?.root || instance.cwd, worktree.path)).length,
+        sessions: countSessionFiles(piSessionDirFor(worktree.path)),
+      })),
+    };
+  }
+
+  function countSessionFiles(dir: string): number {
+    try { return fs.readdirSync(dir).filter((file) => file.endsWith(".jsonl")).length; } catch { return 0; }
+  }
+
+  /** The newest session recorded in `cwd`, or a fresh, empty one when asked. */
+  function worktreeSession(cwd: string, create: boolean): { sessionFile: string | null; created: boolean } {
+    const dir = piSessionDirFor(cwd);
+    let newest: { file: string; mtime: number } | null = null;
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (!name.endsWith(".jsonl")) continue;
+        const file = path.join(dir, name);
+        const mtime = fs.statSync(file).mtimeMs;
+        if (!newest || mtime > newest.mtime) newest = { file, mtime };
+      }
+    } catch {}
+    if (newest) return { sessionFile: newest.file, created: false };
+    if (!create) return { sessionFile: null, created: false };
+    // Pi has no "new session in another folder" for extensions, but it opens
+    // a session in the folder its header names. An empty session is a header.
+    const now = new Date();
+    const id = randomUUID();
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${now.toISOString().replace(/[:.]/g, "-")}_${id}.jsonl`);
+    fs.writeFileSync(file, `${JSON.stringify({ type: "session", version: 3, id, timestamp: now.toISOString(), cwd: path.resolve(cwd) })}\n`, { flag: "wx" });
+    return { sessionFile: file, created: true };
+  }
+
+  async function handleWorktreeRequest(req: http.IncomingMessage, res: http.ServerResponse, urlPath: string): Promise<void> {
+    const send = (status: number, body: any) => {
+      res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      if (req.method === "GET") {
+        const dir = knownRepoDir(new URL(`http://localhost${req.url}`).searchParams.get("root"));
+        const overview = dir ? await worktreeOverview(dir) : null;
+        return send(200, overview || { repo: null, worktrees: [], branches: [] });
+      }
+      const body = await readJsonBody(req, 64 * 1024);
+      const dir = knownRepoDir(body.root);
+      if (!dir) return send(400, { error: "That folder is not a git repository known to Tau", code: "unknown_repo" });
+
+      if (urlPath === "/api/git/worktrees") {
+        const result: any = await addWorktree(dir, { branch: body.branch, createBranch: !!body.createBranch, base: body.base, path: body.path });
+        if (!result.ok) return send(400, { error: result.message, code: result.code });
+        knownProjectDirs.add(result.worktree.path);
+        return send(200, { worktree: result.worktree });
+      }
+
+      const target = String(body.path || "");
+      const worktree = (await listWorktrees(dir)).find((item) => sameFolder(item.path, target));
+      if (!worktree) return send(400, { error: "That folder is not a worktree of this repository", code: "not_a_worktree" });
+
+      if (urlPath === "/api/git/worktrees/remove") {
+        // Never pull the folder out from under a running Pi.
+        const busy = getRunningInstances().some((instance) => instance.cwd && sameFolder(findRepo(instance.cwd)?.root || instance.cwd, worktree.path));
+        if (busy) return send(409, { error: "A session is running in that worktree", code: "in_use" });
+        const result: any = await removeWorktree(dir, { path: worktree.path, force: !!body.force });
+        if (!result.ok) return send(result.code === "dirty" ? 409 : 400, { error: result.message, code: result.code });
+        return send(200, { removed: result.path, branch: result.branch });
+      }
+
+      if (urlPath === "/api/git/worktrees/session") {
+        return send(200, worktreeSession(worktree.path, !!body.create));
+      }
+      send(404, { error: "Not found" });
+    } catch (e: any) {
+      send(e?.statusCode || 500, { error: e?.message || "worktree_request_failed" });
+    }
+  }
 
   // ── Git status and diff (Changes panel) ───────────────────────────────
   // Read-only: only `status`, `rev-parse` and `diff` are ever invoked, with

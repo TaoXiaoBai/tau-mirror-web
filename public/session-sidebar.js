@@ -11,6 +11,8 @@ export class SessionSidebar {
     this.onSessionSelect = onSessionSelect;
     this.onSessionDeleted = options.onSessionDeleted || null;
     this.onSessionRenamed = options.onSessionRenamed || null;
+    // Opens the worktree manager for a repository (its root folder).
+    this.onWorktrees = options.onWorktrees || null;
     this.confirmAction = typeof options.confirmAction === 'function'
       ? options.confirmAction
       : async () => false;
@@ -513,48 +515,105 @@ export class SessionSidebar {
       this.container.appendChild(favGroup);
     }
 
-    // Regular project groups
-    for (const project of this.projects) {
-      const group = document.createElement('div');
-      group.className = 'project-group';
-      const isCollapsed = this.collapsedProjects.has(project.dirName);
+    // Project groups. Folders that are checkouts (worktrees) of one git
+    // repository share a group, each under its branch.
+    for (const group of this.groupProjects()) {
+      const groupEl = document.createElement('div');
+      groupEl.className = 'project-group';
+      const isCollapsed = this.collapsedProjects.has(group.key);
+      const total = group.projects.reduce((sum, project) => sum + project.sessions.length, 0);
 
       const header = document.createElement('div');
       header.className = `project-header${isCollapsed ? ' collapsed' : ''}`;
-
-      const pathParts = project.path.split(/[\\/]/).filter(Boolean);
-      const shortPath = pathParts.length > 0 ? pathParts[pathParts.length - 1] : project.path;
-
       header.innerHTML = `
         <span class="chevron">▼</span>
-        <span title="${this.escapeHtml(project.path)}">${this.escapeHtml(shortPath)}</span>
-        <span class="project-count">${project.sessions.length}</span>
+        <span class="project-name" title="${this.escapeHtml(group.title)}">${this.escapeHtml(group.name)}</span>
+        <span class="project-count">${total}</span>
       `;
-
-      header.addEventListener('click', () => {
-        if (this.collapsedProjects.has(project.dirName)) {
-          this.collapsedProjects.delete(project.dirName);
-        } else {
-          this.collapsedProjects.add(project.dirName);
-        }
-        header.classList.toggle('collapsed');
-        sessionsDiv.classList.toggle('collapsed');
-      });
-
-      group.appendChild(header);
+      if (group.repoRoot && this.onWorktrees) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'project-worktrees';
+        button.title = t('worktrees');
+        button.setAttribute('aria-label', `${t('worktrees')}: ${group.name}`);
+        button.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="8" r="2.2"/><path d="M6 7.2v9.6M18 10.2c0 4-6 3-11.5 6"/></svg>';
+        button.addEventListener('click', (event) => {
+          event.stopPropagation();
+          this.onWorktrees(group.repoRoot);
+        });
+        header.insertBefore(button, header.querySelector('.project-count'));
+      }
 
       const sessionsDiv = document.createElement('div');
       sessionsDiv.className = `project-sessions${isCollapsed ? ' collapsed' : ''}`;
+      header.addEventListener('click', () => {
+        if (this.collapsedProjects.has(group.key)) this.collapsedProjects.delete(group.key);
+        else this.collapsedProjects.add(group.key);
+        header.classList.toggle('collapsed');
+        sessionsDiv.classList.toggle('collapsed');
+      });
+      groupEl.appendChild(header);
 
-      for (const session of project.sessions) {
-        sessionsDiv.appendChild(this.buildSessionItem(session, project));
+      for (const project of group.projects) {
+        if (group.projects.length > 1) {
+          const label = document.createElement('div');
+          label.className = 'worktree-heading';
+          const branch = project.repo?.branch || this.folderName(project.repo?.root || project.path);
+          label.innerHTML = `
+            <span class="worktree-heading-branch">${this.escapeHtml(branch)}</span>
+            <span class="worktree-heading-path" title="${this.escapeHtml(project.path)}">${this.escapeHtml(this.folderName(project.path))}</span>
+          `;
+          sessionsDiv.appendChild(label);
+        }
+        for (const session of project.sessions) {
+          sessionsDiv.appendChild(this.buildSessionItem(session, project));
+        }
       }
 
-      group.appendChild(sessionsDiv);
-      this.container.appendChild(group);
+      groupEl.appendChild(sessionsDiv);
+      this.container.appendChild(groupEl);
     }
 
     if (this.searchQuery) this.applySearch();
+  }
+
+  hasSession(filePath) {
+    return this.projects.some((project) => project.sessions.some((session) => session.filePath === filePath));
+  }
+
+  folderName(value) {
+    const parts = String(value || '').split(/[\\/]/).filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1] : String(value || '');
+  }
+
+  /**
+   * Projects in list order, with folders of one git repository merged into
+   * a single group at the position of its most recent member.
+   */
+  groupProjects() {
+    const groups = new Map();
+    for (const project of this.projects) {
+      const key = project.repo?.id ? `repo:${project.repo.id}` : `dir:${project.dirName}`;
+      let group = groups.get(key);
+      if (!group) {
+        group = {
+          key,
+          name: project.repo?.name || this.folderName(project.path),
+          title: project.repo?.id ? project.repo.id.replace(/[\\/]\.git$/, '') : project.path,
+          repoRoot: project.repo?.root || null,
+          projects: [],
+        };
+        groups.set(key, group);
+      }
+      group.projects.push(project);
+    }
+    for (const group of groups.values()) {
+      // The main checkout first, then the others by recency (list order).
+      group.projects.sort((a, b) => Number(!!b.repo?.main) - Number(!!a.repo?.main));
+      const main = group.projects.find((project) => project.repo?.main);
+      if (main) group.repoRoot = main.repo.root;
+    }
+    return [...groups.values()];
   }
 
   formatTime(isoTimestamp) {

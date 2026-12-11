@@ -48,6 +48,7 @@ const sidebar = new SessionSidebar(
   {
     onSessionDeleted: handleSessionDeleted,
     onSessionRenamed: handleSessionRenamed,
+    onWorktrees: (root) => { void openWorktreeManager(root); },
     confirmAction: async (title, message) => {
       const result = await requestInlineDialog('confirm', { title, message });
       return result.confirmed === true;
@@ -3548,6 +3549,10 @@ function handleMirrorSync(data) {
   const previousActiveSessionFile = mirrorActiveSessionFile;
   const sessionChanged = previousActiveSessionFile !== (data.sessionFile || null);
   updateLongSessionNotice(data);
+  // A session the list has not seen yet (a new worktree, a continued file).
+  if (sessionChanged && data.sessionFile && !sidebar.hasSession(data.sessionFile)) {
+    void sidebar.loadSessions({ quiet: true }).then(() => sidebar.setActive(data.sessionFile));
+  }
   if (sessionChanged) {
     resetConversationMetrics();
     currentStreamingElement = null;
@@ -4655,6 +4660,52 @@ function buildThemeGrid() {
     });
     themeGrid.appendChild(btn);
   }
+}
+
+// ── Worktrees ─────────────────────────────────────────────────────────
+// The manager loads on first use.
+let worktreePanel = null;
+async function openWorktreeManager(root) {
+  if (!worktreePanel) {
+    const { createWorktreePanel } = await import('./worktrees.js');
+    worktreePanel = createWorktreePanel({
+      notify: (message, kind = 'info') => showToast(message, kind, kind === 'error' ? 4600 : 2600),
+      openWorktree,
+      onChanged: () => { void sidebar.loadSessions({ quiet: true }); },
+    });
+  }
+  await worktreePanel.open(root);
+}
+
+const sameFolderPath = (a, b) => {
+  const clean = (value) => String(value || '').replace(/[\\/]+$/, '').replace(/\\/g, '/');
+  return !!a && !!b && clean(a) === clean(b);
+};
+
+// Switching to a worktree means working in its folder: join a session that
+// is already running there, else resume the most recent one recorded there,
+// else start a new one.
+async function openWorktree(worktree) {
+  const currentPort = IN_HUB ? currentHubPort() : Number(location.port || 0);
+  const running = liveInstances.find((item) => sameFolderPath(item.cwd, worktree.path) && Number(item.port) !== currentPort);
+  if (running) {
+    window.location.assign(IN_HUB ? `/w/${running.port}/` : `${location.protocol}//${location.hostname}:${running.port}/`);
+    return;
+  }
+  const res = await fetch('/api/git/worktrees/session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    // The hub starts new sessions itself; a single Pi needs a file to switch to.
+    body: JSON.stringify({ root: worktree.path, path: worktree.path, create: !IN_HUB }),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+  if (IN_HUB) {
+    await hubOpenSession(data.sessionFile ? { sessionFile: data.sessionFile } : { cwd: worktree.path });
+    return;
+  }
+  const result = await rpcCommand({ type: 'resume_session', sessionFile: data.sessionFile }, t('worktreeSwitching'));
+  if (!result?.success) throw new Error(result?.error || t('worktreeOpenFailed'));
 }
 
 // The editor is only needed inside Settings, so its code loads on first use.
