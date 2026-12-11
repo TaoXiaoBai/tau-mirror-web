@@ -20,6 +20,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import QRCode from "qrcode";
 import { createStaticServer } from "../lib/static-assets.mjs";
 import { createFileMetaCache, mapLimit, readSessionHead, compileSearchQuery, searchSessionFile } from "../lib/session-scan.mjs";
+import { leanMessage, leanAssistantEvent } from "../lib/slim-message.mjs";
 
 // Load tau settings from ~/.pi/agent/settings.json (falls back to env vars)
 function loadTauSettings(): { port: number; host: string; autoStart: boolean; user: string; pass: string; authEnabled?: boolean; projectsDir?: string } {
@@ -2155,8 +2156,9 @@ export default function (pi: ExtensionAPI) {
     }
     // `partial` repeats the whole accumulated message on every token. The
     // browser rebuilds the text from deltas, so sending it made streaming
-    // cost grow with the square of the answer length.
-    const { partial: _partial, ...lean } = assistantMessageEvent;
+    // cost grow with the square of the answer length. The end-of-block events
+    // repeat the block's full text as well.
+    const lean = leanAssistantEvent(assistantMessageEvent);
     if (!COALESCED_DELTA_TYPES.has(lean.type) || typeof lean.delta !== "string") {
       broadcast({ type: "event", event: { type: "message_update", assistantMessageEvent: lean } });
       return;
@@ -2466,7 +2468,7 @@ export default function (pi: ExtensionAPI) {
         }
         broadcast({ type: "event", event: {
           type: eventType,
-          messages: lastAssistant ? [lastAssistant] : [],
+          messages: lastAssistant ? [leanMessage(lastAssistant)] : [],
           contextUsage: currentContextUsage(ctx),
         } });
         // During automatic compaction agent_end precedes compaction_start/end.
@@ -2474,6 +2476,9 @@ export default function (pi: ExtensionAPI) {
         // compaction lock; snapshots will reconcile once the lifecycle settles.
         if (compactionState.active) setMirrorWorkState(true, "compacting");
         else setMirrorWorkState(false, "idle");
+      } else if ((eventType === "message_start" || eventType === "message_end") && event?.message) {
+        // Encrypted reasoning and signatures stay on the server.
+        broadcast({ type: "event", event: { type: eventType, ...event, message: leanMessage(event.message) } });
       } else {
         broadcast({ type: "event", event: { type: eventType, ...event } });
       }
@@ -2739,9 +2744,11 @@ export default function (pi: ExtensionAPI) {
 
   function slimEntry(entry: any, refQuery: string, trimText: boolean): any {
     if (entry?.type !== "message" || !entry.message || !Array.isArray(entry.message.content)) return entry;
-    let modified = false;
+    // Encrypted reasoning and signatures stay on the server.
+    const leaned = leanMessage(entry.message);
+    let modified = leaned !== entry.message;
     let truncated = false;
-    const content = entry.message.content.map((block: any, index: number) => {
+    const content = leaned.content.map((block: any, index: number) => {
       if (block?.type === "image" && typeof block.data === "string" && block.data.length > MIN_INLINE_IMAGE_REF) {
         modified = true;
         return {
