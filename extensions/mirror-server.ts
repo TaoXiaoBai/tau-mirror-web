@@ -21,6 +21,8 @@ import QRCode from "qrcode";
 import { createStaticServer } from "../lib/static-assets.mjs";
 import { createFileMetaCache, mapLimit, readSessionHead, compileSearchQuery, searchSessionFile } from "../lib/session-scan.mjs";
 import { leanMessage, leanAssistantEvent } from "../lib/slim-message.mjs";
+import { readSessionTail, readSessionTailSync } from "../lib/session-tail.mjs";
+import { rolloverSession } from "../lib/session-rollover.mjs";
 
 // Load tau settings from ~/.pi/agent/settings.json (falls back to env vars)
 function loadTauSettings(): { port: number; host: string; autoStart: boolean; user: string; pass: string; authEnabled?: boolean; projectsDir?: string } {
@@ -614,130 +616,20 @@ export default function (pi: ExtensionAPI) {
   }
 
   /**
-   * Read JSONL records backwards until the latest session_info is found.
+   * The latest session name and the id of the last entry, read from the end
+   * of the file.
    *
    * A fixed-size tail is not sufficient: after a rename, a long assistant/tool
    * response can move the name megabytes away from EOF. That made Tau fall back
-   * to an older title after Pi or the computer restarted. This scanner reads
-   * in blocks and retains only the one JSONL record crossing a block boundary.
+   * to an older title after Pi or the computer restarted. The scan itself lives
+   * in lib/session-tail.mjs and stays linear on files of any length.
    */
   function inspectSessionFileTail(filePath: string): SessionTailInfo {
-    const fd = fs.openSync(filePath, "r");
-    try {
-      const stat = fs.fstatSync(fd);
-      const blockSize = 64 * 1024;
-      let position = stat.size;
-      let carry = Buffer.alloc(0);
-      let lastEntryId: string | null = null;
-
-      const inspectLine = (line: Buffer): string | null | undefined => {
-        const text = line.toString("utf8").replace(/\r$/, "").trim();
-        if (!text) return undefined;
-        try {
-          const entry = JSON.parse(text);
-          if (lastEntryId === null && typeof entry?.id === "string") lastEntryId = entry.id;
-          if (entry?.type === "session_info") {
-            return typeof entry.name === "string" ? entry.name.trim() : "";
-          }
-        } catch {}
-        return undefined;
-      };
-
-      while (position > 0) {
-        const size = Math.min(blockSize, position);
-        position -= size;
-        const chunk = Buffer.allocUnsafe(size);
-        fs.readSync(fd, chunk, 0, size, position);
-        const data = carry.length ? Buffer.concat([chunk, carry]) : chunk;
-        let lineEnd = data.length;
-        // A final newline terminates the preceding record; it is not an extra
-        // record. Move past it before searching for the previous separator.
-        if (lineEnd > 0 && data[lineEnd - 1] === 10) lineEnd--;
-
-        let firstSeparator = -1;
-        for (let i = lineEnd - 1; i >= 0; i--) {
-          if (data[i] !== 10) continue;
-          if (firstSeparator < 0) firstSeparator = i;
-          const found = inspectLine(data.subarray(i + 1, lineEnd));
-          if (found !== undefined) return { name: found, lastEntryId };
-          lineEnd = i;
-        }
-
-        if (position === 0) {
-          const found = inspectLine(data.subarray(0, lineEnd));
-          if (found !== undefined) return { name: found, lastEntryId };
-          carry = Buffer.alloc(0);
-        } else {
-          // Keep only the leading partial record. Complete records were already
-          // inspected above and must not be parsed again with the prior block.
-          const carryEnd = firstSeparator >= 0 ? firstSeparator : lineEnd;
-          carry = Buffer.from(data.subarray(0, carryEnd));
-        }
-      }
-
-      return { name: null, lastEntryId };
-    } finally {
-      fs.closeSync(fd);
-    }
+    return readSessionTailSync(filePath);
   }
 
-  async function inspectSessionFileTailAsync(filePath: string): Promise<SessionTailInfo> {
-    const handle = await fs.promises.open(filePath, "r");
-    try {
-      const stat = await handle.stat();
-      const blockSize = 64 * 1024;
-      let position = stat.size;
-      let carry = Buffer.alloc(0);
-      let lastEntryId: string | null = null;
-      let scannedBlocks = 0;
-
-      const inspectLine = (line: Buffer): string | null | undefined => {
-        const text = line.toString("utf8").replace(/\r$/, "").trim();
-        if (!text) return undefined;
-        try {
-          const entry = JSON.parse(text);
-          if (lastEntryId === null && typeof entry?.id === "string") lastEntryId = entry.id;
-          if (entry?.type === "session_info") {
-            return typeof entry.name === "string" ? entry.name.trim() : "";
-          }
-        } catch {}
-        return undefined;
-      };
-
-      while (position > 0) {
-        const size = Math.min(blockSize, position);
-        position -= size;
-        const chunk = Buffer.allocUnsafe(size);
-        await handle.read(chunk, 0, size, position);
-        // Large JSON parsing and Buffer concatenation are still CPU work. Yield
-        // periodically so streaming/UI events are not starved on a cold scan.
-        if (++scannedBlocks % 8 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
-        const data = carry.length ? Buffer.concat([chunk, carry]) : chunk;
-        let lineEnd = data.length;
-        if (lineEnd > 0 && data[lineEnd - 1] === 10) lineEnd--;
-
-        let firstSeparator = -1;
-        for (let i = lineEnd - 1; i >= 0; i--) {
-          if (data[i] !== 10) continue;
-          if (firstSeparator < 0) firstSeparator = i;
-          const found = inspectLine(data.subarray(i + 1, lineEnd));
-          if (found !== undefined) return { name: found, lastEntryId };
-          lineEnd = i;
-        }
-
-        if (position === 0) {
-          const found = inspectLine(data.subarray(0, lineEnd));
-          if (found !== undefined) return { name: found, lastEntryId };
-          carry = Buffer.alloc(0);
-        } else {
-          const carryEnd = firstSeparator >= 0 ? firstSeparator : lineEnd;
-          carry = Buffer.from(data.subarray(0, carryEnd));
-        }
-      }
-      return { name: null, lastEntryId };
-    } finally {
-      await handle.close();
-    }
+  function inspectSessionFileTailAsync(filePath: string): Promise<SessionTailInfo> {
+    return readSessionTail(filePath);
   }
 
   function readLatestSessionName(filePath: string): string | null {
@@ -762,47 +654,9 @@ export default function (pi: ExtensionAPI) {
         if (bytesRead !== 1 || boundary[0] !== 10) return { validBoundary: false, found: false, name: null };
       }
 
-      const blockSize = 64 * 1024;
-      let position = start;
-      let pending = Buffer.alloc(0);
-      let found = false;
-      let name: string | null = null;
-      while (position < end) {
-        const size = Math.min(blockSize, end - position);
-        const chunk = Buffer.allocUnsafe(size);
-        const { bytesRead } = await handle.read(chunk, 0, size, position);
-        if (bytesRead <= 0) break;
-        position += bytesRead;
-        const data = pending.length
-          ? Buffer.concat([pending, chunk.subarray(0, bytesRead)])
-          : chunk.subarray(0, bytesRead);
-        let lineStart = 0;
-        for (let i = 0; i < data.length; i++) {
-          if (data[i] !== 10) continue;
-          const line = data.subarray(lineStart, i).toString("utf8").replace(/\r$/, "");
-          lineStart = i + 1;
-          try {
-            const entry = JSON.parse(line);
-            if (entry?.type === "session_info") {
-              found = true;
-              name = typeof entry.name === "string" ? entry.name.trim() : "";
-            }
-          } catch {}
-        }
-        pending = Buffer.from(data.subarray(lineStart));
-      }
-      // The stat snapshot can end at a complete final line even without LF.
-      // Parse it only when all requested bytes were read.
-      if (position === end && pending.length > 0) {
-        try {
-          const entry = JSON.parse(pending.toString("utf8").replace(/\r$/, ""));
-          if (entry?.type === "session_info") {
-            found = true;
-            name = typeof entry.name === "string" ? entry.name.trim() : "";
-          }
-        } catch {}
-      }
-      return { validBoundary: true, found, name };
+      // Only the bytes added since the cached size are read.
+      const tail = await readSessionTail(filePath, { start, end });
+      return { validBoundary: true, found: tail.name !== null, name: tail.name };
     } finally {
       await handle.close();
     }
@@ -825,9 +679,38 @@ export default function (pi: ExtensionAPI) {
     // Cold cache reads use asynchronous file I/O so listing long sessions does
     // not pause Pi's WebSocket events or token streaming. Truncation, in-place
     // edits, and invalid append boundaries intentionally take this safe path.
+    if (stat.size > COLD_NAME_SCAN_BYTES) {
+      // A multi-gigabyte file takes many seconds to read through, and the
+      // session list waits for every file. Look in the most recent part now;
+      // if the latest rename is older than that, the list shows the name from
+      // the start of the file while the rest is read in the background.
+      const recent = await readSessionTail(filePath, { start: stat.size - COLD_NAME_SCAN_BYTES, end: stat.size });
+      if (recent.name !== null) {
+        cacheSessionName(filePath, stat, recent.name);
+        return recent.name;
+      }
+      finishColdNameScan(filePath, stat);
+      return null;
+    }
     const name = (await inspectSessionFileTailAsync(filePath)).name;
     cacheSessionName(filePath, stat, name);
     return name;
+  }
+
+  const COLD_NAME_SCAN_BYTES = 64 * 1024 * 1024;
+  const coldNameScans = new Set<string>();
+  function finishColdNameScan(filePath: string, stat: fs.Stats): void {
+    const key = sessionCacheKey(filePath);
+    if (coldNameScans.has(key)) return;
+    coldNameScans.add(key);
+    void readSessionTail(filePath, { end: stat.size })
+      .then((older) => {
+        cacheSessionName(filePath, stat, older.name);
+        // The list entry was stored with the name from the start of the file.
+        if (older.name !== null) sessionMetaCache.delete(filePath);
+      })
+      .catch(() => {})
+      .finally(() => coldNameScans.delete(key));
   }
 
   function rememberCurrentSessionName(filePath: string, name: string): void {
@@ -961,6 +844,37 @@ export default function (pi: ExtensionAPI) {
   // Session replacement is available only on a command context. The browser
   // asks the event context to queue this command, then reconnects after Pi has
   // rebound the selected historical session.
+  pi.registerCommand("tau-rollover", {
+    description: "Continue this session in a fresh file from the latest compaction (the old file is kept)",
+    handler: async (_args, ctx) => {
+      const sessionFile = ctx.sessionManager.getSessionFile();
+      if (!sessionFile || !fs.existsSync(sessionFile)) {
+        ctx.ui.notify("Tau：当前会话还没有写入文件，无需续接", "warning");
+        return;
+      }
+      try {
+        await ctx.waitForIdle();
+        const result: any = rolloverSession(sessionFile, { name: pi.getSessionName() || null });
+        if (!result.ok) {
+          const reasons: Record<string, string> = {
+            "no-compaction": "最近的记录里没有压缩点。先执行一次 /compact，再续接。",
+            "branched": "当前分支不经过最近一次压缩，无法安全地从那里截断。",
+            "kept-entry-not-found": "找不到压缩保留的起始记录。",
+            "not-a-session": "会话文件格式无法识别。",
+          };
+          ctx.ui.notify(`Tau 无法续接：${reasons[result.reason] || result.reason}`, "warning");
+          return;
+        }
+        await ctx.switchSession(result.file);
+        const megabytes = (bytes: number) => bytes >= 1024 * 1024 ? `${(bytes / 1048576).toFixed(bytes >= 100 * 1048576 ? 0 : 1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+        ctx.ui.notify(`Tau 已续接到新的会话文件：${megabytes(result.originalBytes)} → ${megabytes(result.keptBytes)}。原文件保持不变，向上滚动仍可看到之前的记录。`, "info");
+      } catch (e: any) {
+        console.error("[Mirror] Rollover failed:", e?.message || e);
+        ctx.ui.notify(`Tau 续接失败：${e?.message || e}`, "error");
+      }
+    },
+  });
+
   pi.registerCommand("tau-resume", {
     description: "Resume a Pi session selected from Tau",
     handler: async (args, ctx) => {
@@ -1734,8 +1648,28 @@ export default function (pi: ExtensionAPI) {
     return { ...publicState, queuedPrompts: compactionPromptQueue.length };
   }
 
+  // Pi works this out by walking the whole conversation, which takes tens of
+  // milliseconds at a hundred thousand entries and seconds at millions. Tau
+  // asks on every snapshot and several times per turn, so the answer is kept
+  // until the conversation moves: a new entry (the leaf changes), another
+  // branch, another session or another model.
+  let contextUsageMemo: { key: string; usage: any } | null = null;
+  function piContextUsage(ctx?: ExtensionContext | null) {
+    if (!ctx) return undefined;
+    let key: string | null = null;
+    try {
+      const sessions = ctx.sessionManager;
+      const model: any = ctx.model;
+      key = [sessions.getSessionFile() || sessions.getSessionId(), sessions.getLeafId(), model?.provider, model?.id, model?.contextWindow].join("|");
+    } catch {}
+    if (key !== null && contextUsageMemo?.key === key) return contextUsageMemo.usage;
+    const usage = ctx.getContextUsage();
+    contextUsageMemo = key === null ? null : { key, usage };
+    return usage;
+  }
+
   function currentContextUsage(ctx?: ExtensionContext | null) {
-    const usage = ctx?.getContextUsage();
+    const usage = piContextUsage(ctx);
     const contextWindow = Number(usage?.contextWindow || compactionState.contextWindow || ctx?.model?.contextWindow) || 0;
     if (compactionState.active) {
       return { tokens: null, contextWindow, compacting: true };
@@ -1987,7 +1921,7 @@ export default function (pi: ExtensionAPI) {
     };
     compactionState = completed;
     const ctx = latestCtx;
-    const authoritativeUsage = ctx?.getContextUsage();
+    const authoritativeUsage = piContextUsage(ctx);
     const estimatedTokensAfter = typeof details.estimatedTokensAfter === "number"
       ? details.estimatedTokensAfter
       : Number.NaN;
@@ -2851,10 +2785,14 @@ export default function (pi: ExtensionAPI) {
     const sessionName = pi.getSessionName();
     const sessionFile = ctx.sessionManager.getSessionFile();
     const contextUsage = currentContextUsage(ctx);
+    let sessionBytes = 0;
+    try { if (sessionFile) sessionBytes = fs.statSync(sessionFile).size; } catch {}
 
     return {
       type: "mirror_sync",
       entries,
+      sessionBytes,
+      longSessionBytes: LONG_SESSION_BYTES,
       model,
       thinkingLevel,
       tokenSaverEnabled,
@@ -4495,6 +4433,36 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     }
   }
 
+  // From this size on the interface suggests continuing in a fresh file.
+  // Measured on Pi 1.9: at 270 MB a turn waits about half a second longer and
+  // Pi holds 0.45 GB; at 1.35 GB it is eight seconds and 1.8 GB.
+  const LONG_SESSION_BYTES = Math.max(1, Number(process.env.TAU_LONG_SESSION_MB) || 256) * 1024 * 1024;
+
+  // A session file written by /tau-rollover records which file it continues
+  // and at which byte that file's part of the history ends.
+  function sessionContinuation(filePath: string, dirName: string): { dirName: string; file: string; before: number } | null {
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(filePath, "r");
+      const head = Buffer.allocUnsafe(16 * 1024);
+      const read = fs.readSync(fd, head, 0, head.length, 0);
+      const newline = head.subarray(0, read).indexOf(10);
+      if (newline < 0) return null;
+      const link = JSON.parse(head.subarray(0, newline).toString("utf8"))?.tauContinues;
+      const before = Number(link?.before);
+      if (typeof link?.file !== "string" || !Number.isSafeInteger(before) || before <= 0) return null;
+      // Only a sibling file, never a path.
+      const file = path.basename(link.file);
+      const parent = resolveAllowedSessionPath(path.join(path.dirname(filePath), file));
+      if (!parent || sessionPathsEqual(parent, filePath) || fs.statSync(parent).size < before) return null;
+      return { dirName, file, before };
+    } catch {
+      return null;
+    } finally {
+      if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+    }
+  }
+
   // Session history is read backwards in pages. This keeps a long JSONL file
   // from being fully parsed + serialized on the server and fully JSON.parsed
   // by the browser before the newest messages become usable.
@@ -4580,6 +4548,9 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
         cursor,
         hasMore: cursor > 0,
         fileSize: stat.size,
+        // At the start of a file that continues another one, say where the
+        // earlier history is so the reader can keep scrolling back into it.
+        ...(cursor === 0 ? { continuation: sessionContinuation(filePath, dirName) } : {}),
       }));
     } catch (e: any) {
       res.writeHead(500, { "Content-Type": "application/json" });

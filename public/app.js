@@ -7,6 +7,7 @@ import { watchCodeBlocks } from './highlight.js';
 import { attachComposerAutocomplete } from './autocomplete.js';
 import { createGitPanel } from './git-panel.js';
 import { createInlineThinkFilter } from './thinking.js';
+import { renderMarkdown } from './markdown.js';
 import { announce, notificationsEnabled, notificationsSupported, setNotificationsEnabled } from './notifications.js';
 import { WebSocketClient } from './websocket-client.js';
 import { StateManager } from './state.js';
@@ -260,6 +261,9 @@ let mirrorActiveSessionFile = null; // The live session file path from the TUI
 let viewingActiveSession = true; // Whether we're viewing the live session or a historical one
 let historyPreviewSessionFile = null;
 let historyPageState = null;
+// Ids of the session entries already on the page (see renderSessionHistory).
+const renderedEntryIds = new Set();
+messageRenderer.onClear = () => renderedEntryIds.clear();
 let historyPageAbort = null;
 let historyBufferedEntries = [];
 let historyBufferedLoading = false;
@@ -605,9 +609,31 @@ function updateScrollBottomButton(atBottom = null) {
   }
 }
 
-// At the very end of the conversation, whatever the last scroll event was.
-function pinnedToBottom() {
-  return messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight < 2;
+// Telling the reader's scrolling apart from the page's own.
+//
+// The position also moves up when content above it shrinks, and by the time
+// the scroll event is handled new output may have arrived underneath, so "is
+// it at the very end" is not a reliable test. An upward move counts as the
+// reader's when they are visibly driving it (wheel and touch are handled
+// directly; here: a pointer held on the list, or a scroll key just pressed)
+// or when it ends well away from the end of the conversation.
+const FOLLOW_SLACK_PX = 150;
+let scrollIntentUntil = 0;
+let listPointerDown = false;
+const noteScrollIntent = () => { scrollIntentUntil = performance.now() + 1000; };
+messagesContainer.addEventListener('pointerdown', () => { listPointerDown = true; noteScrollIntent(); });
+for (const type of ['pointerup', 'pointercancel']) {
+  window.addEventListener(type, () => { if (listPointerDown) { listPointerDown = false; noteScrollIntent(); } });
+}
+// A scrollbar drag can end without a pointerup; the next plain move shows it.
+window.addEventListener('pointermove', (event) => { if (listPointerDown && event.buttons === 0) listPointerDown = false; }, { passive: true });
+window.addEventListener('keydown', (event) => {
+  if (event.key === 'PageUp' || event.key === 'Home' || event.key === 'ArrowUp' || (event.key === ' ' && event.shiftKey)) noteScrollIntent();
+}, true);
+
+function movedByReader() {
+  if (listPointerDown || performance.now() < scrollIntentUntil) return true;
+  return messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight >= FOLLOW_SLACK_PX;
 }
 
 function suspendMessageAutoScroll() {
@@ -624,6 +650,7 @@ async function loadOlderHistoryPage() {
     const chunk = historyBufferedEntries.splice(start);
     renderSessionHistory(chunk, {
       prepend: true,
+      known: true,
       deferOlder: false,
       accountMetrics: false,
       onDone: () => { historyBufferedLoading = false; },
@@ -649,6 +676,7 @@ async function loadOlderHistoryPage() {
     if (page !== historyPageState || page.generation !== renderGeneration) return;
     page.cursor = Number(data.cursor) || 0;
     page.hasMore = !!data.hasMore;
+    const continuesInto = adoptContinuation(page, data);
     if (page.bootstrap) {
       page.bootstrap = false;
       page.loading = false;
@@ -659,11 +687,14 @@ async function loadOlderHistoryPage() {
       renderOwnsLoading = true;
       renderSessionHistory(data.entries, {
         prepend: true,
+        leader: page.pendingDivider,
         onDone: () => {
           if (page === historyPageState) page.loading = false;
         },
       });
+      page.pendingDivider = null;
     }
+    if (continuesInto) page.pendingDivider = continuesInto;
   } catch (error) {
     if (error?.name !== 'AbortError') {
       console.warn('[History] Could not load older page:', error);
@@ -679,13 +710,14 @@ messagesContainer.addEventListener('scroll', () => {
   const currentTop = messagesContainer.scrollTop;
   const movingUpNow = currentTop + 8 < previousMessagesScrollTop;
   if (movingUpNow && !historyPrependInProgress) {
-    if (pinnedToBottom()) {
-      // The content got shorter (a reasoning block folding away, a streaming
-      // cursor going) and the browser pulled the position up with it. The
-      // reader did not scroll: they are still at the end.
-      previousMessagesScrollTop = currentTop;
-    } else {
+    if (movedByReader()) {
       suspendMessageAutoScroll();
+    } else {
+      // The content above got shorter (a reasoning block or tool card folding
+      // away, a streaming cursor going) and the browser moved the position
+      // with it. The reader did not scroll: keep following.
+      previousMessagesScrollTop = currentTop;
+      if (!userScrollLock && messageRenderer.isNearBottom) messageRenderer.scrollToBottom();
     }
   }
   if (scrollBtnPending) return;
@@ -694,7 +726,7 @@ messagesContainer.addEventListener('scroll', () => {
     scrollBtnPending = false;
     const threshold = 150;
     const currentTop = messagesContainer.scrollTop;
-    const movingUp = currentTop + 8 < previousMessagesScrollTop && !pinnedToBottom();
+    const movingUp = currentTop + 8 < previousMessagesScrollTop && movedByReader();
     const movingDown = currentTop > previousMessagesScrollTop + 2;
     if (movingUp && !historyPrependInProgress) suspendMessageAutoScroll();
     previousMessagesScrollTop = currentTop;
@@ -1146,6 +1178,8 @@ function handleAgentEnd(event) {
       tag: 'tau-finished',
     });
   }
+  // The agent is idle: a good moment to tidy long-lived lists.
+  setTimeout(sealOldMessages, 600);
   // message_end should arrive first, but agent_end is a final safety net after
   // reconnects or extension event loss.
   if (currentStreamingElement && last) handleMessageEnd(last);
@@ -3427,6 +3461,7 @@ async function switchSession(sessionFile, session = null, project = null) {
             loading: true,
             generation: myGeneration,
           };
+          historyPageState.pendingDivider = adoptContinuation(historyPageState, data);
           messageRenderer.clear();
           toolCardRenderer.clear();
           renderSessionHistory(data.entries || [], {
@@ -3512,6 +3547,7 @@ function handleMirrorSync(data) {
   // inherit usage, streaming state, or resume hints from the previous one.
   const previousActiveSessionFile = mirrorActiveSessionFile;
   const sessionChanged = previousActiveSessionFile !== (data.sessionFile || null);
+  updateLongSessionNotice(data);
   if (sessionChanged) {
     resetConversationMetrics();
     currentStreamingElement = null;
@@ -3800,6 +3836,152 @@ historyResumeBtn?.addEventListener('click', async () => {
 
 const HISTORY_VISIBLE_TAIL = 36;
 
+// ── History pages ─────────────────────────────────────────────────────────
+// Older history is kept in containers of a page each. The browser lays out
+// and paints a container only while it is near the viewport, so the cost of a
+// frame follows the number of pages on screen, not the number of messages
+// ever loaded. Without this, every frame walked every message in the list.
+function createHistoryPage() {
+  const page = document.createElement('div');
+  page.className = 'history-page';
+  return page;
+}
+
+function mountHistoryPage(page, beforeNode, insert) {
+  // A page can end up empty: tool results attach to cards mounted elsewhere.
+  if (page.childElementCount === 0) return;
+  insert(page, beforeNode);
+  settleHistoryPage(page);
+}
+
+// Skipping starts once the browser has drawn the page and knows its height;
+// see the same note on streamed blocks in stream-markdown.js.
+function settleHistoryPage(page) {
+  requestAnimationFrame(() => requestAnimationFrame(() => page.classList.add('is-settled')));
+}
+
+// Messages that arrive live are direct children of the list. In a tab that
+// stays open for a long session they would pile up there, so the oldest are
+// moved into pages whenever the agent goes idle. Nothing moves on screen: a
+// page lays its children out exactly as the list does.
+const LIVE_MESSAGES_MAX = 160;
+const LIVE_MESSAGES_KEEP = 80;
+const HISTORY_PAGE_SIZE = 80;
+function sealOldMessages() {
+  if (historyBufferedLoading || historyPageState?.loading) return;
+  const isPage = (node) => node.classList.contains('history-page');
+  const direct = [...messagesContainer.children].filter((node) => !isPage(node));
+  if (direct.length <= LIVE_MESSAGES_MAX) return;
+  const firstKept = direct[direct.length - LIVE_MESSAGES_KEEP];
+  let run = [];
+  const seal = () => {
+    for (let i = 0; i < run.length; i += HISTORY_PAGE_SIZE) {
+      const group = run.slice(i, i + HISTORY_PAGE_SIZE);
+      const page = createHistoryPage();
+      messagesContainer.insertBefore(page, group[0]);
+      for (const node of group) page.appendChild(node);
+      settleHistoryPage(page);
+    }
+    run = [];
+  };
+  for (const node of [...messagesContainer.children]) {
+    if (node === firstKept) break;
+    // Pages, elements the interface finds by id and anything still changing
+    // stay where they are; the messages on either side are sealed separately
+    // so the order never changes.
+    if (isPage(node) || node.id || node.querySelector('.streaming, .is-active')) seal();
+    else run.push(node);
+  }
+  seal();
+}
+
+// The file being read has reached its beginning and says which file it
+// continues. Paging then carries on in that file, from the byte where its
+// part of the history ends. Returns the divider to show at the seam.
+function adoptContinuation(page, data) {
+  const next = data?.continuation;
+  if (page.hasMore || !next || typeof next.file !== 'string' || !(Number(next.before) > 0)) return null;
+  page.dirName = next.dirName;
+  page.file = next.file;
+  page.cursor = Number(next.before);
+  page.hasMore = true;
+  const divider = document.createElement('div');
+  divider.className = 'system-message history-seam history';
+  divider.textContent = t('historySeam');
+  return divider;
+}
+
+// A long session file makes Pi slow to open and slower on every turn. Past a
+// size set by the server, offer to continue in a fresh file.
+function updateLongSessionNotice(data) {
+  const el = document.getElementById('long-session-notice');
+  if (!el) return;
+  const bytes = Number(data?.sessionBytes) || 0;
+  const limit = Number(data?.longSessionBytes) || 0;
+  const key = `tau-long-session-dismissed:${data?.sessionFile || ''}`;
+  let dismissedAt = 0;
+  try { dismissedAt = Number(localStorage.getItem(key)) || 0; } catch {}
+  // Dismissed notices come back once the file has doubled again.
+  if (!data?.sessionFile || !limit || bytes < limit || (dismissedAt && bytes < dismissedAt * 2)) {
+    el.classList.add('hidden');
+    el.replaceChildren();
+    return;
+  }
+  const size = bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.round(bytes / 1024 ** 2)} MB`;
+  el.innerHTML = `
+    <span class="long-session-text">${escapeHtml(t('longSessionNotice', { size }))}</span>
+    <button type="button" class="long-session-action">${escapeHtml(t('longSessionContinue'))}</button>
+    <button type="button" class="long-session-dismiss">${escapeHtml(t('longSessionLater'))}</button>`;
+  el.querySelector('.long-session-action').addEventListener('click', () => {
+    el.classList.add('hidden');
+    void submitPrompt({ type: 'prompt', clientMessageId: nextClientMessageId(), message: '/tau-rollover' }, { render: false });
+  });
+  el.querySelector('.long-session-dismiss').addEventListener('click', () => {
+    try { localStorage.setItem(key, String(bytes)); } catch {}
+    el.classList.add('hidden');
+  });
+  el.classList.remove('hidden');
+}
+
+// A compaction in the session's past: where it happened, how large the
+// context was, and the summary the model continued from.
+function renderCompactionMarker(entry) {
+  const el = document.createElement('div');
+  el.className = 'system-message compaction-message compaction-done compaction-history history';
+  const before = Number(entry.tokensBefore);
+  const detail = Number.isFinite(before) && before > 0 ? t('compactTokenBefore', { before: formatTokens(before) }) : '';
+  const summary = typeof entry.summary === 'string' ? entry.summary.trim() : '';
+  el.innerHTML = `
+    <span class="compaction-state-icon" aria-hidden="true">✓</span>
+    <span class="compaction-copy">
+      <span class="compaction-primary">${escapeHtml(t('compactedHere'))}</span>
+      <span class="compaction-detail">${escapeHtml(detail)}</span>
+    </span>`;
+  if (summary) {
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'compaction-summary-toggle';
+    toggle.setAttribute('aria-expanded', 'false');
+    toggle.textContent = t('compactSummaryShow');
+    const body = document.createElement('div');
+    body.className = 'compaction-summary';
+    body.hidden = true;
+    toggle.addEventListener('click', () => {
+      const open = body.hidden;
+      // Rendered on first use: a long session can hold thousands of these.
+      if (open && !body.dataset.rendered) {
+        body.innerHTML = renderMarkdown(summary);
+        body.dataset.rendered = '1';
+      }
+      body.hidden = !open;
+      toggle.setAttribute('aria-expanded', String(open));
+      toggle.textContent = t(open ? 'compactSummaryHide' : 'compactSummaryShow');
+    });
+    el.append(toggle, body);
+  }
+  return el;
+}
+
 function scheduleHistoryWork(callback, background = false) {
   if (background && typeof requestIdleCallback === 'function') {
     requestIdleCallback(() => callback(), { timeout: 120 });
@@ -3852,7 +4034,16 @@ function renderSessionHistory(entries, options = {}) {
   const accountMetrics = options.accountMetrics !== false;
   const myGeneration = renderGeneration;
   let userCount = 0, assistantCount = 0, toolCardCount = 0, toolResultCount = 0;
-  const messages = entries.filter((entry) => entry.type === 'message' && entry.message);
+  // The live snapshot and the pages read from the file overlap: the snapshot
+  // holds the newest entries, and the first page starts a little before the
+  // end of the file. Each entry is rendered once.
+  const messages = entries.filter((entry) => {
+    if (!((entry.type === 'message' && entry.message) || entry.type === 'compaction')) return false;
+    if (options.known || typeof entry.id !== 'string') return true;
+    if (renderedEntryIds.has(entry.id)) return false;
+    renderedEntryIds.add(entry.id);
+    return true;
+  });
 
   // Metrics are cheap to aggregate from JSON and should not depend on whether
   // a message has been materialized into DOM yet.
@@ -3880,6 +4071,10 @@ function renderSessionHistory(entries, options = {}) {
   };
 
   function renderOne(entry, trackLatestUsage) {
+    if (entry.type === 'compaction') {
+      messageRenderer.mountHistoryNode(renderCompactionMarker(entry));
+      return;
+    }
     const msg = entry.message;
     if (msg.role === 'user') {
       const content = typeof msg.content === 'string'
@@ -3971,7 +4166,10 @@ function renderSessionHistory(entries, options = {}) {
   }
 
   function insertBeforePreservingPosition(fragment, beforeNode) {
-    const anchor = beforeNode || messagesContainer.firstChild;
+    let anchor = beforeNode || messagesContainer.firstChild;
+    // The anchor may have been moved into a history page since it was chosen.
+    while (anchor && anchor.parentNode && anchor.parentNode !== messagesContainer) anchor = anchor.parentNode;
+    if (anchor && anchor.parentNode !== messagesContainer) anchor = messagesContainer.firstChild;
     const anchorTop = anchor?.getBoundingClientRect().top;
     const previousAnchorMode = messagesContainer.style.overflowAnchor;
     historyPrependInProgress = true;
@@ -4001,10 +4199,12 @@ function renderSessionHistory(entries, options = {}) {
   }
 
   if (prepend) {
-    const fragment = document.createDocumentFragment();
-    processRange(0, messages.length, fragment, { background: true, trackLatestUsage: false }, () => {
+    const page = createHistoryPage();
+    processRange(0, messages.length, page, { background: true, trackLatestUsage: false }, () => {
       if (myGeneration !== renderGeneration) return;
-      insertBeforePreservingPosition(fragment, options.beforeNode || messagesContainer.firstChild);
+      // Marks the seam between this (older) file and the one that continues it.
+      if (options.leader) page.appendChild(options.leader);
+      mountHistoryPage(page, options.beforeNode || messagesContainer.firstChild, insertBeforePreservingPosition);
       options.onReady?.();
       complete();
     });
@@ -4030,10 +4230,10 @@ function renderSessionHistory(entries, options = {}) {
       return;
     }
 
-    const olderFragment = document.createDocumentFragment();
-    processRange(0, tailStart, olderFragment, { background: true, trackLatestUsage: false }, () => {
+    const olderPage = createHistoryPage();
+    processRange(0, tailStart, olderPage, { background: true, trackLatestUsage: false }, () => {
       if (myGeneration !== renderGeneration) return;
-      insertBeforePreservingPosition(olderFragment, tailAnchor);
+      mountHistoryPage(olderPage, tailAnchor, insertBeforePreservingPosition);
       complete();
     });
   });

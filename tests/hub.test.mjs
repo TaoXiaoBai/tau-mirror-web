@@ -28,6 +28,8 @@ function request(port, urlPath, { method = "GET", headers = {}, body } = {}) {
   });
 }
 
+const get = (port, urlPath) => request(port, urlPath);
+
 const post = (port, urlPath, body, headers = {}) =>
   request(port, urlPath, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body });
 
@@ -155,6 +157,54 @@ test("resuming a session reuses the process that already has it open", async () 
     assert.equal(projects.length, 1);
     assert.equal(projects[0].sessions[0].id, "s1");
     assert.equal(projects[0].sessions[0].firstMessage, "message 0");
+  });
+});
+
+test("asks before opening a very large session and can continue it in a fresh file", async () => {
+  await withHub({ largeSessionBytes: 2000 }, async ({ port, home, project }) => {
+    const dir = path.join(home, ".pi", "agent", "sessions", "--project--");
+    const entry = (id, parentId, extra) => JSON.stringify({ id, parentId, timestamp: "2026-01-01T00:00:01.000Z", ...extra });
+    const message = (id, parentId, text) => entry(id, parentId, { type: "message", message: { role: "user", content: [{ type: "text", text }] } });
+    const lines = [JSON.stringify({ type: "session", version: 3, id: "big", timestamp: "2026-01-01T00:00:00.000Z", cwd: project })];
+    let parent = null;
+    for (let i = 0; i < 30; i++) { lines.push(message(`a${i}`, parent, `early ${i} ${"x".repeat(80)}`)); parent = `a${i}`; }
+    lines.push(entry("c1", parent, { type: "compaction", summary: "so far", firstKeptEntryId: "a28", tokensBefore: 9 }));
+    lines.push(message("z1", "c1", "after"));
+    const big = path.join(dir, "big.jsonl");
+    fs.writeFileSync(big, lines.join("\n") + "\n");
+    const original = fs.readFileSync(big);
+
+    const asked = await post(port, "/hub/workers", { sessionFile: big });
+    assert.equal(asked.status, 409);
+    assert.equal(asked.json.code, "large_session");
+    assert.equal(asked.json.sizeBytes, original.length);
+    assert.equal(asked.json.canContinue, true);
+    assert.ok(asked.json.keptBytes < original.length / 4);
+    assert.equal((await get(port, "/hub/workers")).json.workers.length, 0, "nothing was started");
+
+    const continued = await post(port, "/hub/workers", { sessionFile: big, largeSession: "continue" });
+    assert.equal(continued.status, 200);
+    const started = (await get(port, "/hub/workers")).json.workers[0];
+    assert.notEqual(started.sessionFile, big);
+    assert.equal(path.dirname(started.sessionFile), dir);
+    const header = JSON.parse(fs.readFileSync(started.sessionFile, "utf8").split("\n")[0]);
+    assert.equal(header.parentSession, big);
+    assert.deepEqual(fs.readFileSync(big), original, "the large file is untouched");
+
+    // Opening the original anyway is still possible, and a session without a
+    // compaction says so instead of offering to continue.
+    const forced = await post(port, "/hub/workers", { sessionFile: big, largeSession: "open" });
+    assert.equal(forced.status, 200);
+    assert.notEqual(forced.json.port, continued.json.port);
+    const plain = path.join(dir, "plain.jsonl");
+    fs.writeFileSync(plain, [lines[0], ...lines.slice(1, 31)].join("\n") + "\n");
+    const noCompaction = await post(port, "/hub/workers", { sessionFile: plain });
+    assert.equal(noCompaction.status, 409);
+    assert.equal(noCompaction.json.canContinue, false);
+    assert.equal(noCompaction.json.reason, "no-compaction");
+    const refused = await post(port, "/hub/workers", { sessionFile: plain, largeSession: "continue" });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.json.code, "rollover_failed");
   });
 });
 

@@ -45,7 +45,7 @@ async function api(path, options) {
   const res = await fetch(path, options);
   let data = null;
   try { data = await res.json(); } catch { /* empty body */ }
-  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error(data?.error || `HTTP ${res.status}`), { status: res.status, data });
   return data;
 }
 
@@ -163,12 +163,44 @@ async function startSession(payload, button) {
     });
     window.location.assign(data.url);
   } catch (error) {
-    showNotice(`${t('hubStartFailed')}: ${error.message}`, 'error');
+    if (error.data?.code === 'large_session') askLargeSession(error.data, payload, button);
+    else showNotice(`${t('hubStartFailed')}: ${error.message}`, 'error');
     if (button) {
       button.disabled = false;
       button.textContent = label;
     }
   }
+}
+
+const gigabytes = (bytes) => bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
+
+// A very large session file: say what opening it costs and offer to continue
+// in a fresh file instead.
+function askLargeSession(info, payload, button) {
+  noticeEl.replaceChildren();
+  noticeEl.className = 'hub-notice hub-choice';
+  noticeEl.appendChild(el('p', 'hub-choice-text', t('hubLargeSession', {
+    size: gigabytes(info.sizeBytes),
+    need: gigabytes(info.estimatedMemoryBytes),
+    total: gigabytes(info.totalMemoryBytes),
+  })));
+  if (!info.canContinue) noticeEl.appendChild(el('p', 'hub-choice-text', t(info.reason === 'no-compaction' ? 'hubLargeNoCompaction' : 'hubLargeCannotContinue')));
+  const actions = el('div', 'hub-choice-actions');
+  const choose = (label, largeSession, primary) => {
+    const action = el('button', primary ? 'hub-btn primary' : 'hub-btn', label);
+    action.type = 'button';
+    action.addEventListener('click', () => {
+      clearNotice();
+      if (largeSession) startSession({ ...payload, largeSession }, button);
+    });
+    actions.appendChild(action);
+    return action;
+  };
+  if (info.canContinue) choose(t('hubLargeContinue'), 'continue', true);
+  choose(t('hubLargeOpen'), 'open', false);
+  choose(t('hubLargeCancel'), null, false);
+  noticeEl.appendChild(actions);
+  actions.firstChild.focus();
 }
 
 form.addEventListener('submit', (event) => {

@@ -99,6 +99,7 @@ export class MessageRenderer {
     this._streamingPaintTimers.clear();
     this._mountTarget = null;
     this.container.replaceChildren();
+    this.onClear?.();
   }
 
   setMountTarget(target = null) {
@@ -107,6 +108,12 @@ export class MessageRenderer {
 
   _append(node) {
     (this._mountTarget || this.container).appendChild(node);
+  }
+
+  /** Mount an element built elsewhere in the place history is being rendered to. */
+  mountHistoryNode(node) {
+    this._append(node);
+    return node;
   }
 
   /**
