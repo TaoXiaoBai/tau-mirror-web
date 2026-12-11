@@ -273,6 +273,18 @@ function renderRecentFolders() {
   }
 }
 
+// Folders of one git repository next to each other, at the place of the most
+// recently used one, main checkout first.
+function byRepository(list) {
+  const groups = new Map();
+  for (const project of list) {
+    const key = project.repo?.id ? `repo:${project.repo.id}` : `dir:${project.dirName}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(project);
+  }
+  return [...groups.values()].flatMap((group) => group.sort((a, b) => Number(!!b.repo?.main) - Number(!!a.repo?.main)));
+}
+
 function renderHistory() {
   historyEl.replaceChildren();
   if (projects.length === 0) {
@@ -282,7 +294,7 @@ function renderHistory() {
   const query = filterInput.value.trim().toLowerCase();
   const liveByFile = new Map(workers.filter((w) => w.sessionFile).map((w) => [w.sessionFile, w]));
   let shown = 0;
-  for (const project of projects) {
+  for (const project of byRepository(projects)) {
     const sessions = project.sessions.filter((session) => {
       if (!query) return true;
       return `${session.name || ''} ${session.firstMessage || ''} ${project.path}`.toLowerCase().includes(query);
@@ -291,7 +303,9 @@ function renderHistory() {
     shown += sessions.length;
     const group = el('div', 'hub-group');
     const head = el('div', 'hub-group-head');
-    head.appendChild(el('span', 'hub-group-name', baseName(project.path)));
+    head.appendChild(el('span', 'hub-group-name', project.repo?.name || baseName(project.path)));
+    // Checkouts of one repository sit together; the branch tells them apart.
+    if (project.repo?.branch) head.appendChild(el('span', 'hub-tag branch', project.repo.branch));
     head.appendChild(el('span', 'hub-path', shortPath(project.path, home)));
     group.appendChild(head);
 
