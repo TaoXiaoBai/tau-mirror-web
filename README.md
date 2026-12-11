@@ -126,7 +126,7 @@ The model picker is also the provider manager:
 
 OpenAI-compatible endpoints are supported. Leading-slash model IDs are preserved, so an ID such as `/CN/gpt-4o` remains exactly `/CN/gpt-4o`.
 
-**Settings → Accounts and models** covers the providers Pi knows by itself (Anthropic, OpenAI, Google, GitHub Copilot, OpenRouter and the rest of its list):
+**Settings → Accounts and models** covers the providers Pi knows by itself (OpenAI, Google, GitHub Copilot, OpenRouter and the rest of its list):
 
 - **Sign in** with a subscription account. Tau shows what the provider's sign-in asks for, step by step: a page to open, a device code to type there, a choice between methods, a code or address to paste back. When the browser is not on the computer that runs Pi, the page a provider redirects to will not load; paste its full address instead, as the hint under the field says.
 - **Set an API key**, change it or remove it.

@@ -126,7 +126,7 @@ npx github:TaoXiaoBai/tau-mirror-web serve
 
 支持 OpenAI 兼容接口。模型 ID 开头的 `/` 会原样保留，例如 `/CN/gpt-4o` 保存后仍然是 `/CN/gpt-4o`。
 
-**设置 → 账号与模型** 管的是 Pi 自带的那些供应商（Anthropic、OpenAI、Google、GitHub Copilot、OpenRouter 以及它列表里的其他家）：
+**设置 → 账号与模型** 管的是 Pi 自带的那些供应商（OpenAI、Google、GitHub Copilot、OpenRouter 以及它列表里的其他家）：
 
 - 用订阅账号**登录**。供应商的登录流程要什么，页面就一步步给什么：要打开的页面、要去那边输入的验证码、登录方式的选择、要粘贴回来的授权码或地址。如果浏览器不在运行 Pi 的那台电脑上，供应商跳转回来的页面会打不开，这时把那个页面的完整地址粘贴进来即可，输入框下面有提示。
 - **设置 API Key**，更换或移除。
