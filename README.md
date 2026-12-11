@@ -126,6 +126,15 @@ The model picker is also the provider manager:
 
 OpenAI-compatible endpoints are supported. Leading-slash model IDs are preserved, so an ID such as `/CN/gpt-4o` remains exactly `/CN/gpt-4o`.
 
+**Settings → Accounts and models** covers the providers Pi knows by itself (Anthropic, OpenAI, Google, GitHub Copilot, OpenRouter and the rest of its list):
+
+- **Sign in** with a subscription account. Tau shows what the provider's sign-in asks for, step by step: a page to open, a device code to type there, a choice between methods, a code or address to paste back. When the browser is not on the computer that runs Pi, the page a provider redirects to will not load; paste its full address instead, as the hint under the field says.
+- **Set an API key**, change it or remove it.
+- **Sign out.**
+- **Models**: list a provider's models, **Test** one (a real request of a few tokens, reporting how long the answer took or the provider's error), and **Use** one for the current session.
+
+Credentials are stored by Pi in `~/.pi/agent/auth.json`, the same file `/login` writes in the terminal, so both interfaces see the same accounts. A key or token is never sent back to the page. This needs a Pi version that exposes sign-in to extensions (1.9 does); on an older one the pane says so.
+
 ### Plan Mode
 
 The web UI mirrors Pi's authoritative Plan Mode state. It supports planning, execution, pause-after-turn, resuming from unfinished work, stopping, staying in plan mode, and refining a plan. Progress recognizes `[DONE:n]`, checked steps, and localized completion text. If context compaction happens between execution steps, the plan is preserved and resumes afterward. Tool permissions change with the real backend state rather than an optimistic browser-only toggle.
@@ -152,6 +161,26 @@ It is intentionally conservative: enabling it turns thinking off and remembers t
 ### Themes
 
 Six built-in themes, and your own: **Settings → Appearance → New theme** starts from a built-in theme and lets you change a few colors, the chat text size and the fonts, with a live preview. Custom themes are kept in the browser and can be exported and imported as JSON. Theme colors are tokens defined in one file; see [docs/theming.md](docs/theming.md) for the token reference and the theme file format.
+
+### Files: preview and upload
+
+The folder icon in the header opens the project's files (a side panel on wide screens, a sheet on tablets and phones).
+
+- Click a file to **preview** it: source with line numbers and syntax highlighting, rendered Markdown (with a switch to its source), images, audio, video, PDF, and a readable text view of Word `.docx` files (headings, paragraphs, lists, tables). Anything else offers a download. Text previews stop at 2 MB and say so.
+- The preview **reloads by itself** when the file changes on disk and keeps its scroll position, so you can watch a file while Pi edits it.
+- **File references in answers are links.** `src/app.ts:42` or `lib/util.mjs:10-14` in an answer opens that file at that line, with the lines marked. A bare path in inline code works too; a name that matches no file says so instead of opening something else.
+- **Upload** with the arrow button or by dropping files onto the list; they land in the folder being shown. An existing name asks before it is replaced. The size limit is 200 MB per file (`TAU_UPLOAD_MAX_MB`).
+- The `+` beside a file inserts its path into the message.
+
+### Packages and skills
+
+**Settings → Packages and skills** drives Pi's own package manager, so the page and `pi install` / `pi remove` / `pi update` in a terminal work on the same list.
+
+- **Install** a package from npm (`npm:@scope/name`), a git repository (`git:github.com/user/repo`, or its URL) or a folder on the computer, for yourself or for the current project. **Update** one or all, **remove** one.
+- **Skills**: every skill Pi found, with where it comes from. Switch one off or on (stored the way `pi config` stores it), read its `SKILL.md`, write a new one in the page, delete one of your own. Skills that come from a package are switched off rather than deleted.
+- A running session picks changes up when Pi reloads; the pane offers **Reload now** after each change.
+
+Packages run code with your permissions, and skills tell the model what to run. Install only what you trust. If Pi has not marked the project as trusted, its project-level packages and skills are not loaded and the pane says so.
 
 ### Git worktrees
 
@@ -184,6 +213,7 @@ Tau can be configured with environment variables or the optional `tau` block in 
 | `TAU_STATIC_DIR` | bundled `public/` | Use a different directory for the web UI |
 | `TAU_DISABLED` | `0` | Set to `1` to disable automatic startup |
 | `TAU_USER` / `TAU_PASS` | empty | Enable HTTP Basic Authentication |
+| `TAU_UPLOAD_MAX_MB` | `200` | Largest file the page may upload |
 
 Example:
 
@@ -233,6 +263,8 @@ The hub has its own login. On loopback it needs none. On any other address it re
 
 Session file operations are restricted to `.jsonl` files inside Pi's sessions directory. Running sessions cannot be deleted. File browsing, previews, and native open actions are jailed to the active workspace. HTTP and WebSocket requests are origin-checked and size-limited.
 
+File previews are served so that they cannot act as a page of Tau: only types a browser can display are sent inline, each in a sandbox with no scripts, and everything else as a download; an uploaded `.html` or `.svg` therefore cannot run code in your session. Uploads are written to a temporary name and renamed when complete, and names with path separators or reserved names are refused. Sign-in and package changes go through the same authentication and origin checks as every other request; anyone who can reach the page with your credentials can install a package, which runs code, so the advice above about exposing Tau applies with more weight.
+
 The optional `extensions/imessage-bridge.ts` requires `BB_PASSWORD` and `BB_PHONE` environment variables; it contains no default credentials or personal recipient.
 
 ## How it works
@@ -280,7 +312,7 @@ Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), same machi
 
 | | 1.1.0 | 2.x |
 |---|---:|---:|
-| First page load, bytes on the wire | 522.9 KB | 148.9 KB |
+| First page load, bytes on the wire | 522.9 KB | 155.0 KB |
 | Session list, repeat request | 205 ms | 10 ms |
 | Session list, first request after a restart | 1898 ms | 32 ms |
 | Search, rare term | 553 ms | ~210 ms |
@@ -289,7 +321,7 @@ Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), same machi
 | State snapshot with one 300 KB image in view | 596.2 KB | 196.3 KB |
 | Streaming a 1,047-character answer | 186 frames, 196.7 KB | 16 frames, 3.1 KB |
 
-The first-load figure is from 2.4.0; the other rows were measured on 2.0.0 and that code has not changed since. The very first session list after upgrading still parses every file once (about 1.5 s here) and then persists what it learned. Search now orders results newest-first, which costs a little when a common term fills the result cap immediately. The streaming row was measured against the bundled mock provider, which emits tokens faster than a real model; with a real model fewer deltas are merged per frame, while the saving from no longer resending the whole message with every token stays.
+The first-load figure is from 2.5.0 (the file viewer and the two settings panes added there load on first use, with their own styles and text); the other rows were measured on 2.0.0 and that code has not changed since. The very first session list after upgrading still parses every file once (about 1.5 s here) and then persists what it learned. Search now orders results newest-first, which costs a little when a common term fills the result cap immediately. The streaming row was measured against the bundled mock provider, which emits tokens faster than a real model; with a real model fewer deltas are merged per frame, while the saving from no longer resending the whole message with every token stays.
 
 Drawing a long answer while it streams, 2.1.0 against 2.2.0. Headless Chrome with the CPU slowed four times, the bundled mock provider sending about 5,000 characters a second, the view kept at the end of the conversation in both:
 
