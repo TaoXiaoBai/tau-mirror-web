@@ -19,6 +19,7 @@
   <link rel="stylesheet" href="upgrade.css">
   <link rel="stylesheet" href="tau2.css">
   <!-- Fetch the module graph in parallel instead of discovering it level by level. -->
+  <link rel="modulepreload" href="boot.js">
   <link rel="modulepreload" href="app.js">
   <link rel="modulepreload" href="base.js">
   <link rel="modulepreload" href="websocket-client.js">
@@ -55,6 +56,10 @@
           <button class="icon-btn" id="refresh-sessions-btn" title="Refresh sessions" aria-label="Refresh sessions" data-i18n-title="refreshSessions" data-i18n-aria="refreshSessions"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg></button>
         </div>
       </div>
+      <div class="session-sort" id="session-sort" role="group" aria-label="Arrange sessions" data-i18n-aria="sessionSort">
+        <button type="button" class="session-sort-btn" data-sort="project" aria-pressed="true" data-i18n="sortByProject">By project</button>
+        <button type="button" class="session-sort-btn" data-sort="date" aria-pressed="false" data-i18n="sortByDate">By date</button>
+      </div>
       <div class="session-list" id="session-list">
         <div class="session-loading" data-i18n="loadingSessions">Loading sessions…</div>
       </div>
@@ -85,10 +90,10 @@
             </button>
             <div class="thinking-control" id="thinking-control">
               <button class="thinking-tag" id="thinking-btn" title="Set thinking level" aria-label="Thinking: OFF" aria-haspopup="listbox" aria-expanded="false"><span class="thinking-tag-prefix">THINK</span><strong class="thinking-tag-level">OFF</strong></button>
-              <div class="thinking-menu hidden" id="thinking-menu" role="listbox" aria-label="Thinking level"></div>
+              <div class="thinking-menu hidden" id="thinking-menu" role="listbox" aria-label="Thinking level" data-i18n-aria="thinkMenuTitle"></div>
             </div>
             <div class="token-saver-control" id="token-saver-control">
-              <button class="token-saver-tag" id="token-saver-btn" type="button" title="Save tokens" aria-label="Save tokens" aria-pressed="false" data-i18n="tokenSaver" data-i18n-title="tokenSaver">Save tokens</button>
+              <button class="token-saver-tag" id="token-saver-btn" type="button" title="Save tokens" aria-label="Save tokens" aria-pressed="false" data-i18n="tokenSaver" data-i18n-title="tokenSaver" data-i18n-aria="tokenSaver">Save tokens</button>
             </div>
             <div class="plan-control" id="plan-control">
               <button class="plan-tag unavailable" id="plan-mode-btn" title="Plan Mode is loading" aria-haspopup="menu" aria-expanded="false" aria-pressed="false" data-i18n="planLoading">Plan: …</button>
@@ -128,7 +133,7 @@
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7"/><path d="M18 11.5c0 3-3.5 3.5-12 4"/></svg>
               <span class="git-badge" id="git-badge" hidden aria-hidden="true"></span>
             </button>
-            <button class="icon-btn" id="ext-panel-toggle" title="Extension panel" aria-label="Extension panel" aria-expanded="false" hidden>
+            <button class="icon-btn" id="ext-panel-toggle" title="Extension panel" aria-label="Extension panel" data-i18n-title="extPanelOpen" data-i18n-aria="extPanelOpen" aria-expanded="false" hidden>
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
               <span class="git-badge" id="ext-panel-badge" aria-hidden="true"></span>
             </button>
@@ -266,14 +271,16 @@
       </div>
       <button class="settings-close" id="settings-close" aria-label="Close settings" data-i18n-aria="closeSettings"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
     </div>
-    <div class="settings-tabs" role="tablist" aria-label="Settings sections">
+    <div class="settings-tabs" role="tablist" aria-label="Settings sections" data-i18n-aria="settingsSections">
       <button type="button" class="settings-tab active" role="tab" aria-selected="true" aria-controls="settings-pane-general" data-settings-tab="general" data-i18n="settingsTabGeneral">General</button>
       <button type="button" class="settings-tab" role="tab" aria-selected="false" aria-controls="settings-pane-accounts" data-settings-tab="accounts" data-i18n="settingsTabAccounts">Accounts and models</button>
       <button type="button" class="settings-tab" role="tab" aria-selected="false" aria-controls="settings-pane-packages" data-settings-tab="packages" data-i18n="settingsTabPackages">Packages and skills</button>
+      <button type="button" class="settings-tab" role="tab" aria-selected="false" aria-controls="settings-pane-advanced" data-settings-tab="advanced" data-i18n="settingsTabAdvanced">Sending and network</button>
     </div>
     <div class="settings-body">
       <div class="settings-pane" id="settings-pane-accounts" role="tabpanel" hidden></div>
       <div class="settings-pane" id="settings-pane-packages" role="tabpanel" hidden></div>
+      <div class="settings-pane" id="settings-pane-advanced" role="tabpanel" hidden></div>
       <div class="settings-pane" id="settings-pane-general" role="tabpanel">
         <div class="settings-section">
           <div class="settings-section-title" data-i18n="appearance">Appearance</div>
@@ -310,6 +317,14 @@
             <span class="settings-label" data-i18n="notifyDone">Notify me when Pi finishes</span>
             <button class="settings-toggle" id="toggle-notify" role="switch" aria-checked="false" data-i18n-aria="notifyDone" aria-label="Notify me when Pi finishes"></button>
           </div>
+          <div class="settings-row settings-subrow" id="setting-notify-kinds" hidden>
+            <span class="settings-label" data-i18n="notifyKinds">Notify about</span>
+            <span class="settings-checks">
+              <label><input type="checkbox" data-notify-kind="finished" checked> <span data-i18n="notifyKindFinished">finished answers</span></label>
+              <label><input type="checkbox" data-notify-kind="question" checked> <span data-i18n="notifyKindQuestion">questions for me</span></label>
+              <label><input type="checkbox" data-notify-kind="error" checked> <span data-i18n="notifyKindError">errors</span></label>
+            </span>
+          </div>
           <div class="settings-row">
             <span class="settings-label" data-i18n="tokenSaver">Save tokens</span>
             <button class="settings-toggle" id="toggle-token-saver"></button>
@@ -323,11 +338,17 @@
             <button class="settings-toggle on" id="toggle-show-thinking"></button>
           </div>
           <div class="settings-row">
+            <span class="settings-label" data-i18n="foldSteps">Fold the tool steps of finished turns</span>
+            <button class="settings-toggle on" id="toggle-fold-steps" role="switch" aria-checked="true" data-i18n-aria="foldSteps" aria-label="Fold the tool steps of finished turns"></button>
+          </div>
+          <div class="settings-row">
             <span class="settings-label" data-i18n="language">Language</span>
-            <select id="lang-select" class="settings-input" aria-label="Language">
+            <select id="lang-select" class="settings-input" aria-label="Language" data-i18n-aria="language">
               <option value="auto">Auto</option>
               <option value="en">English</option>
               <option value="zh">简体中文</option>
+              <option value="zh-TW">繁體中文</option>
+              <option value="ko">한국어</option>
             </select>
           </div>
         </div>
@@ -353,6 +374,6 @@
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
 
   <!-- Scripts -->
-  <script type="module" src="app.js"></script>
+  <script type="module" src="boot.js" data-entry="app.js"></script>
 </body>
 </html>

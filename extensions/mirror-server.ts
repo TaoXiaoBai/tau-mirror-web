@@ -25,6 +25,7 @@ import { readSessionTail, readSessionTailSync } from "../lib/session-tail.mjs";
 import { rolloverSession } from "../lib/session-rollover.mjs";
 import { RAW_TYPES, fileKind, languageFor, parseRange, readTextPreview, safeUploadName } from "../lib/file-preview.mjs";
 import { docxPreview } from "../lib/docx-preview.mjs";
+import { QUEUE_MODES, checkProxy, maskProxy, writeJsonKey } from "../lib/pi-settings.mjs";
 import { createCardStore } from "../lib/extension-cards.mjs";
 import { createHostGuard, parseAllowedHosts, refusedHostMessage } from "../lib/host-guard.mjs";
 import { describeBranches } from "../lib/session-branches.mjs";
@@ -4114,6 +4115,12 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       return;
     }
 
+    // Queue modes and the network proxy
+    if (urlPath === "/api/settings/pi") {
+      await handlePiSettingsRequest(req, res);
+      return;
+    }
+
     // Packages and skills
     if (urlPath === "/api/packages" || urlPath.startsWith("/api/packages/") || urlPath.startsWith("/api/packages?") || urlPath.startsWith("/api/skills/")) {
       await handlePackagesRequest(req, res, urlPath);
@@ -5027,6 +5034,63 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       sendJson(res, 404, { error: "Not found" });
     } catch (e: any) {
       sendJson(res, e?.statusCode || 500, { error: e?.message || "provider_request_failed" });
+    }
+  }
+
+  // ── Pi settings edited from the page ──────────────────────────────────
+  // How queued messages are delivered (Pi's steeringMode / followUpMode) and
+  // the network proxy (httpProxy). The queue modes go through Pi's settings
+  // manager and reach a running session when it reloads; the proxy is read
+  // when Pi starts, so it applies to Pi processes started afterwards.
+  async function piSettingsOverview() {
+    const tools = await piPackageTools();
+    if (!tools) return { supported: false };
+    let global: any = {};
+    try { global = tools.settingsManager.getGlobalSettings() || {}; } catch {}
+    return {
+      supported: true,
+      steeringMode: tools.settingsManager.getSteeringMode?.() || "one-at-a-time",
+      followUpMode: tools.settingsManager.getFollowUpMode?.() || "one-at-a-time",
+      httpProxy: maskProxy(typeof global.httpProxy === "string" ? global.httpProxy : ""),
+      // What a proxy in the environment would be, so an empty field is not
+      // mistaken for "no proxy in use".
+      envProxy: maskProxy(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || ""),
+      needsReload: packagesNeedReload,
+    };
+  }
+
+  async function handlePiSettingsRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    try {
+      if (req.method === "GET") return sendJson(res, 200, await piSettingsOverview());
+      if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+      const body = await readJsonBody(req, 16 * 1024);
+      const tools = await piPackageTools();
+      if (!tools) return sendJson(res, 501, { error: "This version of Pi does not offer its settings to extensions" });
+      let restartNeeded = false;
+      for (const key of ["steeringMode", "followUpMode"] as const) {
+        if (body[key] === undefined) continue;
+        if (!QUEUE_MODES.includes(body[key])) return sendJson(res, 400, { error: "Unknown mode", code: "bad_mode" });
+        if (key === "steeringMode") tools.settingsManager.setSteeringMode(body[key]);
+        else tools.settingsManager.setFollowUpMode(body[key]);
+        packagesNeedReload = true;
+      }
+      await tools.settingsManager.flush?.();
+      if (body.httpProxy !== undefined) {
+        let current = "";
+        try { current = String(tools.settingsManager.getGlobalSettings()?.httpProxy || ""); } catch {}
+        const checked = checkProxy(body.httpProxy, current);
+        if (!checked.ok) return sendJson(res, 400, { error: "That is not a proxy address Pi can use", code: checked.error });
+        if (!checked.unchanged && (checked.value || "") !== current) {
+          // Pi has no setter for this one; it is a key of the global settings file.
+          writeJsonKey(agentSettingsPath(), "httpProxy", checked.value);
+          restartNeeded = true;
+        }
+      }
+      // Read again: this picks the file up as it now is.
+      const overview = await piSettingsOverview();
+      sendJson(res, 200, { ...overview, restartNeeded });
+    } catch (e: any) {
+      sendJson(res, e?.statusCode || 500, { error: e?.message || "settings_request_failed" });
     }
   }
 

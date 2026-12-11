@@ -22,6 +22,10 @@ export class SessionSidebar {
     this.searchQuery = '';
     this.favourites = JSON.parse(localStorage.getItem('tau-favourites') || '[]');
     this.contextMenu = null;
+    // How the list is arranged: grouped by project folder, or one list with
+    // the most recently used session first.
+    this.sortMode = 'project';
+    try { if (localStorage.getItem('tau-session-sort') === 'date') this.sortMode = 'date'; } catch { /* private mode */ }
 
     // Close context menu on click anywhere
     document.addEventListener('click', () => this.closeContextMenu());
@@ -29,6 +33,53 @@ export class SessionSidebar {
       // Close if right-clicking outside a session item
       if (!e.target.closest('.session-item')) this.closeContextMenu();
     });
+  }
+
+  setSortMode(mode) {
+    this.sortMode = mode === 'date' ? 'date' : 'project';
+    try { localStorage.setItem('tau-session-sort', this.sortMode); } catch { /* private mode */ }
+    this.render();
+  }
+
+  /** Every session in one list, newest first, under headings for how long ago. */
+  renderByDate() {
+    const all = [];
+    for (const project of this.projects) {
+      for (const session of project.sessions) all.push({ session, project, time: Date.parse(session.timestamp) || 0 });
+    }
+    all.sort((a, b) => b.time - a.time);
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const day = 86400000;
+    const buckets = [
+      { label: t('dateToday'), from: startOfToday.getTime() },
+      { label: t('dateYesterday'), from: startOfToday.getTime() - day },
+      { label: t('dateWeek'), from: startOfToday.getTime() - 6 * day },
+      { label: t('dateMonth'), from: startOfToday.getTime() - 29 * day },
+      { label: t('dateOlder'), from: -Infinity },
+    ];
+    let index = 0;
+    for (const bucket of buckets) {
+      const items = [];
+      while (index < all.length && all[index].time >= bucket.from) items.push(all[index++]);
+      if (items.length === 0) continue;
+      const group = document.createElement('div');
+      group.className = 'project-group date-group';
+      const header = document.createElement('div');
+      header.className = 'project-header date-header';
+      const name = document.createElement('span');
+      name.className = 'project-name';
+      name.textContent = bucket.label;
+      const count = document.createElement('span');
+      count.className = 'project-count';
+      count.textContent = String(items.length);
+      header.append(name, count);
+      const sessions = document.createElement('div');
+      sessions.className = 'project-sessions';
+      for (const { session, project } of items) sessions.appendChild(this.buildSessionItem(session, project, { showProject: true }));
+      group.append(header, sessions);
+      this.container.appendChild(group);
+    }
   }
 
   saveFavourites() {
@@ -434,7 +485,7 @@ export class SessionSidebar {
   // Render
   // ═══════════════════════════════════════
 
-  buildSessionItem(session, project) {
+  buildSessionItem(session, project, { showProject = false } = {}) {
     const item = document.createElement('div');
     item.className = 'session-item';
     item.dataset.filePath = session.filePath;
@@ -462,6 +513,18 @@ export class SessionSidebar {
       </div>
       <div class="session-meta">${time}</div>
     `;
+    if (showProject) {
+      // In the by-date list the folder is no longer the heading: say it here.
+      const folder = String(project?.path || project?.dirName || '').split(/[\\/]/).filter(Boolean).pop() || '';
+      if (folder) {
+        const meta = item.querySelector('.session-meta');
+        const where = document.createElement('span');
+        where.className = 'session-project';
+        where.textContent = folder;
+        where.title = project?.path || folder;
+        meta.append(' · ', where);
+      }
+    }
 
     item.addEventListener('click', () => this.onSessionSelect(session, project));
     item.addEventListener('contextmenu', (e) => this.showContextMenu(e, session, project, item));
@@ -513,6 +576,11 @@ export class SessionSidebar {
       }
       favGroup.appendChild(sessionsDiv);
       this.container.appendChild(favGroup);
+    }
+
+    if (this.sortMode === 'date') {
+      this.renderByDate();
+      return;
     }
 
     // Project groups. Folders that are checkouts (worktrees) of one git

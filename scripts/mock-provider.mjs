@@ -7,6 +7,8 @@
 //
 // Prompt keywords select what is streamed:
 //   TOOL          a bash tool call first, then the canned answer
+//   TOOLS<n>      n tool calls one after another (each its own model call,
+//                 with a line of text before every second one), then the answer
 //   REPEAT<n>     the canned answer n times (prose, list, code, math)
 //   PROSE<n>      n paragraphs with lists and no code fences
 //   CODE<n>       one fenced code block with n lines
@@ -70,8 +72,15 @@ const server = http.createServer(async (req, res) => {
     ? last.content
     : Array.isArray(last.content) ? last.content.map((b) => b.text || "").join(" ") : "";
   const id = `chatcmpl-mock-${Date.now()}`;
-  const wantsTool = last.role === "user" && /\bTOOL\b/.test(lastText) && Array.isArray(parsed.tools)
-    && parsed.tools.some((t) => t.function?.name === "bash");
+  const hasBash = Array.isArray(parsed.tools) && parsed.tools.some((t) => t.function?.name === "bash");
+  // TOOLS<n>: keep calling the tool until n results have come back since the
+  // user's message.
+  const lastUserIndex = messages.map((message) => message.role).lastIndexOf("user");
+  const lastUser = messages[lastUserIndex] || {};
+  const lastUserText = typeof lastUser.content === "string" ? lastUser.content : Array.isArray(lastUser.content) ? lastUser.content.map((b) => b.text || "").join(" ") : "";
+  const wantedSteps = Number(/\bTOOLS(\d+)\b/.exec(lastUserText)?.[1] || 0);
+  const doneSteps = messages.slice(lastUserIndex + 1).filter((message) => message.role === "tool").length;
+  const wantsTool = hasBash && ((last.role === "user" && /\bTOOL\b/.test(lastText)) || (wantedSteps > 0 && doneSteps < wantedSteps));
 
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
   sse(res, chunk(id, model, { role: "assistant", content: "" }));
@@ -87,8 +96,10 @@ const server = http.createServer(async (req, res) => {
 
   if (wantsTool) {
     for (let i = 0; i < count("THINK"); i++) await stream(REASONING, "reasoning_content");
-    sse(res, chunk(id, model, { tool_calls: [{ index: 0, id: "call_mock_1", type: "function", function: { name: "bash", arguments: "" } }] }));
-    sse(res, chunk(id, model, { tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ command: "echo tau-mock-tool && ls" }) } }] }));
+    if (wantedSteps > 0 && doneSteps % 2 === 1) await stream(`Step ${doneSteps + 1}: checking the next thing.\n`);
+    const callId = wantedSteps > 0 ? `call_mock_${Date.now()}_${doneSteps + 1}` : "call_mock_1";
+    sse(res, chunk(id, model, { tool_calls: [{ index: 0, id: callId, type: "function", function: { name: "bash", arguments: "" } }] }));
+    sse(res, chunk(id, model, { tool_calls: [{ index: 0, function: { arguments: JSON.stringify({ command: wantedSteps > 0 ? `echo step-${doneSteps + 1}` : "echo tau-mock-tool && ls" }) } }] }));
     sse(res, chunk(id, model, {}, "tool_calls", { prompt_tokens: 120, completion_tokens: 12, total_tokens: 132 }));
   } else {
     if (count("THINK") > 0) {

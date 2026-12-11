@@ -91,8 +91,47 @@ Inside Pi, `/tau-hub` prints the exact command for your installation. Then open 
 | `--pi-arg` | — | Extra argument for every Pi process (repeatable) |
 | `--idle-minutes` | `0` | Stop sessions idle with no browser attached for this long; `0` keeps them |
 | `--qr` | off | Print a QR code for the access link |
+| `--no-update-check` / `TAU_NO_UPDATE_CHECK=1` | checks | Do not look for a newer version at startup |
 
 Sessions that were opened but never given a prompt are stopped after ten minutes without a viewer.
+
+### Status, stop, update
+
+```bash
+node bin/tau.mjs status     # hubs running on this computer, and their sessions
+node bin/tau.mjs stop       # stop the hub and the Pi processes it started
+node bin/tau.mjs update     # update Tau itself
+```
+
+(With `npx`, write `npx github:TaoXiaoBai/tau-mirror-web status`, and so on.)
+
+- **`status`** lists each hub with its address, version and sessions; `--json` prints the same for scripts. It exits with 1 when no hub is running. A running hub leaves a small note in `~/.pi/tau-hub/` (readable only by you) so that `status` and `stop` can find it.
+- **`stop`** asks the hub to shut down and waits until it has. Conversations are saved and can be resumed from **History**. With several hubs running, `--port 3000` picks one; without it, all are stopped. Pi terminals are not touched.
+- **`update`** first says whether a newer version exists (`--check` stops there, with exit code 10 when there is one). Then it updates the copy it runs from: `git pull --ff-only` and `npm install` in a git checkout, `pi update --extensions` when Pi installed it. Restart the hub and Pi afterwards. A copy that is neither cannot update itself, and says so.
+- **At startup** the hub looks once for a newer version (one request for `package.json` on `raw.githubusercontent.com`, nothing about you is sent). If there is one, it prints a line and the hub page shows a notice. `--no-update-check` turns this off.
+
+### Docker
+
+The repository has a `Dockerfile` for the hub: Node 22, Pi, git, ripgrep and Tau, running as an unprivileged user.
+
+```bash
+docker build -t tau .
+docker run -d --name tau -p 3000:3000 \
+  -v tau-pi:/home/tau/.pi \
+  -v "$PWD":/work \
+  tau
+docker logs tau        # the access link, with its token
+```
+
+- `/home/tau/.pi` holds Pi's settings, sign-ins and sessions; keep it in a volume or they are gone with the container. `/work` is the project the sessions work on.
+- In a container the hub listens on all addresses, so it always asks for a token. Set your own with `-e TAU_HUB_TOKEN=…`, or take the generated one from `docker logs`.
+- `http://localhost:3000` works as it is. To open the hub under another name (a server's host name, a domain, a tunnel), list that name: `-e TAU_ALLOWED_HOSTS=tau.example.com`. See [Security](#security-and-network-access).
+- API keys go in as environment variables (`-e OPENAI_API_KEY=…`), or sign in from **Settings → Accounts and models**; the sign-in is stored in the volume.
+- `--build-arg PI_VERSION=1.9.0` pins the Pi version. The image does not check for updates by itself: rebuild it to update.
+- `docker exec tau node /opt/tau/bin/tau.mjs status` shows the sessions; `docker stop tau` shuts the hub down cleanly.
+- Files the agent writes in `/work` belong to the container's user (uid 1000 unless you change it with `--user`).
+
+`.github/workflows/docker-publish.yml` builds the image for amd64 and arm64 and pushes it to GitHub's registry (`ghcr.io/<owner>/tau-mirror-web`) when a `v*` tag is pushed or when it is started by hand. Delete that file if you do not want images published.
 
 ## What is included
 
@@ -102,18 +141,18 @@ Sessions that were opened but never given a prompt are stopped after ten minutes
 - Markdown and mathematical formulas
 - Copy buttons and image paste / drop
 - Reasoning shown where it happened: live with a timer, folded once the answer starts, formatted when opened; also for models that send it inline as `<think>` tags or withhold its text
-- Tool cards
+- Tool cards. Once a turn is finished, a run of two or more tool steps is folded into one line, such as "5 tool steps · bash ×5 · total $0.0027", which opens again with a click; the total is the cost of the model calls that made those steps. **Settings → Conversation → Fold the tool steps of finished turns** turns this off.
 - Past compactions marked in the history, with the summary the model continued from
 - Very long sessions: history loads a page at a time in both directions, and a session can be continued in a fresh file (`/tau-rollover`) without losing sight of the old one
 - Errors displayed directly in the conversation
-- Queued follow-up messages while Pi is working
+- Queued follow-up messages while Pi is working. **Settings → Sending and network** chooses what a message sent in the meantime does: wait in the page until the answer is done (the default, and it can still be removed), steer the current turn, or follow it
 - Output-safe prompts and panels that dynamically leave room for the latest response
 - Fluid layouts for phones, portrait/landscape tablets, laptops, and ultrawide desktops
 - Jump-to-latest control with stable history scrolling
 - Lazy loading for older history and expensive content
 - Syntax highlighting for code blocks, loaded per language on demand
 - `/` completes the session's slash commands (extension commands, skills, prompt templates) and runs them; `@` completes workspace file paths
-- Optional system notification when Pi finishes or needs an answer while the tab is in the background (**Settings → Conversation**)
+- Optional system notification when Pi finishes or needs an answer while the tab is in the background (**Settings → Conversation**). With notifications on, you choose which kinds you get: finished answers, questions for you, errors
 - **Edit from here**: the pencil on one of your messages takes the session back to just before it and puts its text in the composer. What you send becomes another branch of the same session; the earlier one is kept, and a `‹ 2 / 3 ›` switch above the message moves between the versions. Nothing is copied to a new session file (the **Fork** quick action still does that when you want a separate session). A branch made with `/tree` in the terminal shows up the same way. Images of the edited message are not put back in the composer.
 - **`#` attaches another session**: type `#` in the composer, pick a session, and its transcript goes along with your message as context (up to five). The model is given questions, answers, tool calls with short results and the latest compaction summary, shortened from the middle to about 24,000 characters (`TAU_SESSION_REF_MAX_CHARS`). In the conversation it is a small card that opens to show exactly what was sent. A session with a single message is not offered, as in the session list.
 
@@ -154,7 +193,7 @@ It is intentionally conservative: enabling it turns thinking off and remembers t
 
 ### Sessions
 
-- Browse and search historical sessions.
+- Browse and search historical sessions, grouped by project or, with the switch above the list, by date (today, yesterday, last 7 days, last 30 days, earlier).
 - Restore a previous session when you want to continue it.
 - Rename historical sessions persistently.
 - Delete only stopped historical `.jsonl` sessions from the allowed Pi sessions directory.
@@ -221,13 +260,21 @@ Only repositories that already have sessions, or the one the current session is 
 
 ### Git changes
 
-The branch icon in the header opens a read-only view of the working tree: changed files with their status, and a per-file diff against the last commit. The badge shows how many files changed and refreshes when a run finishes.
+The branch icon in the header opens a read-only view of the working tree: changed files with their status, and a per-file diff against the last commit. The badge shows how many files changed and refreshes when a run finishes. On a wide window, **Side by side** puts the old text on the left and the new on the right, with changed lines facing each other; the choice is remembered.
 
 ### Appearance and language
 
 The six color themes remain selectable. **Settings → Appearance → Color mode** can keep the selected theme, follow the operating system, stay light/dark, or switch by local time. Time mode uses a dark theme from 19:00 to 07:00 and restores the preferred light theme during the day.
 
-On first visit, the UI follows the browser / system language. Chinese locales use Simplified Chinese; other locales use English. Change the preference later in **Settings → Language**.
+The interface comes in English, Simplified Chinese (简体中文), Traditional Chinese (繁體中文) and Korean (한국어). On first visit it follows the browser / system language: Taiwan, Hong Kong and Macau locales get Traditional Chinese, other Chinese locales Simplified, Korean gets Korean, everything else English. Change it in **Settings → Language**; the change applies at once. Traditional Chinese and Korean are separate files that are fetched only when one of them is the language in use.
+
+### Sending and network
+
+**Settings → Sending and network** holds three things:
+
+- **While Pi is answering**: what a message you send then does (see *Conversation UI* above). This is kept in the browser.
+- **How Pi delivers queued messages**: Pi's own `steeringMode` and `followUpMode` (one at a time, or all at once), the same settings its terminal uses. A running session picks a change up after Pi reloads; the page offers to do that.
+- **Network proxy**: Pi's `httpProxy` setting, used for its requests to model providers. `http://` and `https://` proxies are accepted; a password in the address is never sent back to the page. Pi reads it at startup, so restart Pi (or start a new session under `tau serve`) after changing it.
 
 ## Configuration
 
@@ -347,7 +394,7 @@ Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), same machi
 
 | | 1.1.0 | 2.x |
 |---|---:|---:|
-| First page load, bytes on the wire | 522.9 KB | 159.9 KB |
+| First page load, bytes on the wire | 522.9 KB | 165.2 KB |
 | Session list, repeat request | 205 ms | 10 ms |
 | Session list, first request after a restart | 1898 ms | 32 ms |
 | Search, rare term | 553 ms | ~210 ms |
@@ -424,6 +471,8 @@ For a local UI checkout:
 $env:TAU_STATIC_DIR = (Resolve-Path .\public)
 pi
 ```
+
+To add an interface language: put its strings in `public/locales/<code>.js` (copy `ko.js` and translate the values), list the code in `LOCALES` and `LOCALE_FILES` in `public/i18n.js`, add an `<option>` to the language list in `public/index.html`, and add its table to the `addStrings({…})` call of each module that has one. `npm test` fails until the new language has every string with the same placeholders.
 
 ## License
 

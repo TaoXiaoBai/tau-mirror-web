@@ -1,3 +1,4 @@
+import { t } from './i18n.js';
 /**
  * Tool Card - Renders and updates tool execution cards (collapsible)
  */
@@ -39,7 +40,7 @@ export class ToolCardRenderer {
           ${argsPreview ? `<span class="tool-args-preview">${this.escapeHtml(argsPreview)}</span>` : ''}
         </div>
         <div class="tool-header-right">
-          <button class="tool-action-btn copy-output-btn" title="复制工具输出" onclick="event.stopPropagation(); var t=this.closest('.tool-card').querySelector('.tool-output'); if(!t||!t.textContent.trim())return; var s=t.textContent,b=this; (navigator.clipboard?navigator.clipboard.writeText(s):new Promise(function(r){var a=document.createElement('textarea');a.value=s;a.style.cssText='position:fixed;left:-9999px';document.body.appendChild(a);a.select();document.execCommand('copy');document.body.removeChild(a);r()})).then(function(){b.classList.add('copied');setTimeout(function(){b.classList.remove('copied')},1500)})"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg></button>
+          <button class="tool-action-btn copy-output-btn" title="${t('copyTool')}" onclick="event.stopPropagation(); var t=this.closest('.tool-card').querySelector('.tool-output'); if(!t||!t.textContent.trim())return; var s=t.textContent,b=this; (navigator.clipboard?navigator.clipboard.writeText(s):new Promise(function(r){var a=document.createElement('textarea');a.value=s;a.style.cssText='position:fixed;left:-9999px';document.body.appendChild(a);a.select();document.execCommand('copy');document.body.removeChild(a);r()})).then(function(){b.classList.add('copied');setTimeout(function(){b.classList.remove('copied')},1500)})"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg></button>
           <div class="tool-status ${status}">${this.getStatusLabel(status)}</div>
         </div>
       </div>
@@ -178,7 +179,7 @@ export class ToolCardRenderer {
 
     const copyBtn = document.createElement('button');
     copyBtn.className = 'tool-action-btn copy-output-btn';
-    copyBtn.title = '复制工具输出';
+    copyBtn.title = t('copyTool');
     copyBtn.innerHTML = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
     copyBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -292,11 +293,20 @@ export class ToolCardRenderer {
 
   getStatusLabel(status) {
     return {
-      pending: '等待',
-      streaming: '运行中',
-      complete: '完成',
-      error: '出错',
+      pending: t('pending'),
+      streaming: t('running'),
+      complete: t('complete'),
+      error: t('error'),
     }[status] || status || '';
+  }
+
+  /** Put the status labels of the cards already shown into the language now in use. */
+  relabelStatuses(root = document) {
+    for (const element of root.querySelectorAll('.tool-status')) {
+      const status = ['pending', 'streaming', 'complete', 'error'].find((name) => element.classList.contains(name));
+      if (status) element.textContent = this.getStatusLabel(status);
+    }
+    for (const button of root.querySelectorAll('.copy-output-btn')) button.title = t('copyTool');
   }
 
   /** Compact preview for the header line */

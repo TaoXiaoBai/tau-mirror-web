@@ -659,7 +659,15 @@ export function createHub(options = {}) {
     if (req.method !== "GET" && !sameOrigin(req)) return sendJson(res, 403, { error: "Forbidden origin" });
 
     if (route === "/hub/info" && req.method === "GET") {
-      return sendJson(res, 200, { hub: true, version, authRequired: !!token, platform: process.platform, home: userHome });
+      return sendJson(res, 200, { hub: true, version, authRequired: !!token, platform: process.platform, home: userHome, update: options.update?.() || null });
+    }
+    // `tau stop`: the same orderly shutdown as Ctrl+C, asked for over HTTP so
+    // that it works the same way on every platform.
+    if (route === "/hub/shutdown" && req.method === "POST") {
+      if (!sameOrigin(req)) return sendJson(res, 403, { error: "Forbidden origin" });
+      sendJson(res, 200, { ok: true, stopping: true });
+      setTimeout(() => { (options.onShutdownRequest || (() => { void stop(); }))(); }, 50);
+      return;
     }
     if (route === "/hub/workers" && req.method === "GET") {
       return sendJson(res, 200, { workers: await listWorkers() });

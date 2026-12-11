@@ -4,7 +4,11 @@
  */
 import { t } from './i18n.js';
 
+// The two-column layout is fetched the first time that view is used.
+let splitDiffRows = null;
+
 const MAX_RENDER_LINES = 4000;
+const DIFF_VIEW_KEY = 'tau-diff-view';
 
 function statusOf(file) {
   const code = `${file.index}${file.worktree}`;
@@ -28,6 +32,21 @@ export function createGitPanel({ button, badge }) {
   let listEl = null;
   let diffEl = null;
   let summaryEl = null;
+  let viewBtn = null;
+  let lastDiff = null;
+  // One column (the diff as git prints it) or two (old beside new).
+  let diffView = 'unified';
+  try { if (localStorage.getItem(DIFF_VIEW_KEY) === 'split') diffView = 'split'; } catch { /* private mode */ }
+  // Two columns need room: on a narrow window the diff is one column and the
+  // button is not shown, whatever was chosen on a wide one.
+  const wideEnough = window.matchMedia('(min-width: 901px)');
+  const splitNow = () => diffView === 'split' && wideEnough.matches;
+  wideEnough.addEventListener?.('change', () => { if (lastDiff) renderDiff(lastDiff, { keepScroll: true }); });
+  const syncViewBtn = () => {
+    if (!viewBtn) return;
+    viewBtn.textContent = t(diffView === 'split' ? 'gitViewUnified' : 'gitViewSplit');
+    viewBtn.setAttribute('aria-pressed', String(diffView === 'split'));
+  };
   let status = null;
   let selected = null;
   let lastFocus = null;
@@ -85,7 +104,16 @@ export function createGitPanel({ button, badge }) {
     closeBtn.setAttribute('aria-label', t('gitClose'));
     closeBtn.title = t('gitClose');
     closeBtn.addEventListener('click', close);
-    header.append(title, summaryEl, refreshBtn, closeBtn);
+    viewBtn = el('button', 'git-panel-btn git-view-btn');
+    viewBtn.type = 'button';
+    viewBtn.addEventListener('click', () => {
+      diffView = diffView === 'split' ? 'unified' : 'split';
+      try { localStorage.setItem(DIFF_VIEW_KEY, diffView); } catch { /* private mode */ }
+      syncViewBtn();
+      if (lastDiff) renderDiff(lastDiff, { keepScroll: true });
+    });
+    syncViewBtn();
+    header.append(title, summaryEl, viewBtn, refreshBtn, closeBtn);
 
     const body = el('div', 'git-panel-body');
     listEl = el('div', 'git-file-list');
@@ -157,12 +185,49 @@ export function createGitPanel({ button, badge }) {
     if (!selected) diffEl.replaceChildren(el('p', 'git-empty', t('gitSelectFile')));
   }
 
-  function renderDiff(data) {
+  function renderSplit(data) {
+    const { rows, truncated } = splitDiffRows(data.diff, { maxRows: MAX_RENDER_LINES });
+    const table = el('div', 'git-split');
+    table.setAttribute('role', 'table');
+    const fragment = document.createDocumentFragment();
+    const cell = (side, which) => {
+      const number = el('span', `git-split-n ${side ? side.kind : 'none'}`, side ? String(side.n) : '');
+      number.setAttribute('aria-hidden', 'true');
+      const text = el('span', `git-split-text ${which} ${side ? side.kind : 'none'}`, side ? (side.text === '' ? ' ' : side.text) : '');
+      return [number, text];
+    };
+    for (const row of rows) {
+      if (row.type === 'hunk') {
+        fragment.appendChild(el('div', 'git-split-hunk', row.text));
+        continue;
+      }
+      fragment.append(...cell(row.left, 'left'), ...cell(row.right, 'right'));
+    }
+    table.appendChild(fragment);
+    diffEl.appendChild(table);
+    if (data.truncated || truncated) diffEl.appendChild(el('p', 'git-note', t('gitTruncated')));
+  }
+
+  function renderDiff(data, { keepScroll = false } = {}) {
+    lastDiff = data;
+    const scrollTop = diffEl.scrollTop;
     diffEl.replaceChildren();
     const head = el('div', 'git-diff-path', data.path);
     diffEl.appendChild(head);
     if (!data.diff) {
       diffEl.appendChild(el('p', 'git-empty', t('gitNoDiff')));
+      return;
+    }
+    if (splitNow()) {
+      if (!splitDiffRows) {
+        void import('./diff-rows.js').then((module) => {
+          splitDiffRows = module.splitDiffRows;
+          if (lastDiff === data && splitNow()) renderDiff(data, { keepScroll });
+        });
+        return;
+      }
+      renderSplit(data);
+      diffEl.scrollTop = keepScroll ? scrollTop : 0;
       return;
     }
     const pre = el('div', 'git-diff-lines');
@@ -188,7 +253,7 @@ export function createGitPanel({ button, badge }) {
     pre.appendChild(fragment);
     diffEl.appendChild(pre);
     if (data.truncated || shown >= MAX_RENDER_LINES) diffEl.appendChild(el('p', 'git-note', t('gitTruncated')));
-    diffEl.scrollTop = 0;
+    diffEl.scrollTop = keepScroll ? scrollTop : 0;
   }
 
   async function showDiff(filePath) {
