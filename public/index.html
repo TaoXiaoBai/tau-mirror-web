@@ -223,6 +223,10 @@
         <button class="icon-btn" id="file-sidebar-up" title="Parent folder" data-i18n-title="parentDir">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>
         </button>
+        <button class="icon-btn" id="file-sidebar-upload" title="Upload files here" aria-label="Upload files here" data-i18n-title="fileUpload" data-i18n-aria="fileUpload">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/></svg>
+        </button>
+        <input type="file" id="file-upload-input" multiple hidden>
         <button class="icon-btn" id="file-sidebar-finder" title="Open in file manager" data-i18n-title="fileManager">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>
         </button>
@@ -232,6 +236,9 @@
       <div class="file-list" id="file-list"></div>
     </div>
   </div>
+
+  <!-- File viewer -->
+  <aside class="file-viewer" id="file-viewer" hidden tabindex="-1"></aside>
 
   <!-- Settings Overlay -->
   <div class="settings-overlay hidden" id="settings-overlay"></div>

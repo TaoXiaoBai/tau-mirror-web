@@ -433,6 +433,87 @@ const fileBrowser = new FileBrowser(fileList, fileSidebarPath, messageInput, (fi
   const ext = name.split('.').pop()?.toLowerCase() || '';
   pendingFilePaths.push({ path: filePath, name, ext });
   renderAttachmentPreviews();
+}, {
+  onOpenFile: (filePath) => { void openFileViewer(filePath); },
+  onUploadFiles: (files, dir) => { void uploadFiles(files, dir); },
+  insertLabel: t('fileInsertPath'),
+});
+
+// ── File viewer ───────────────────────────────────────────────────────
+// Loaded on first use.
+let fileViewer = null;
+async function openFileViewer(filePath, where = {}) {
+  if (!fileViewer) {
+    const { createFileViewer } = await import('./file-viewer.js');
+    fileViewer = createFileViewer({
+      host: document.getElementById('file-viewer'),
+      notify: (message, kind = 'info') => showToast(message, kind, kind === 'error' ? 4200 : 1800),
+      insertPath: (target) => fileBrowser.insertPath(target),
+    });
+  }
+  await fileViewer.open(filePath, where);
+}
+
+// A reference such as `src/app.ts:42` in the conversation.
+document.addEventListener('click', async (event) => {
+  const link = event.target.closest?.('a.file-ref');
+  if (!link) return;
+  event.preventDefault();
+  try {
+    const res = await fetch(`/api/file/resolve?ref=${encodeURIComponent(link.dataset.fileRef || '')}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error('not found');
+    const found = await res.json();
+    await openFileViewer(found.path, { line: Number(link.dataset.line) || null, endLine: Number(link.dataset.endLine) || null });
+  } catch {
+    showToast(t('fileRefNotFound', { path: link.dataset.fileRef || '' }), 'error', 3600);
+  }
+});
+
+// ── Uploads ───────────────────────────────────────────────────────────
+// One request per file, into the folder the file list shows.
+async function uploadFiles(files, dir) {
+  const target = dir || fileBrowser.currentPath || '';
+  let done = 0;
+  for (const file of files) {
+    const send = (overwrite) => fetch(`/api/files/upload?dir=${encodeURIComponent(target)}&name=${encodeURIComponent(file.name)}${overwrite ? '&overwrite=1' : ''}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    });
+    try {
+      showToast(t('fileUploading', { name: file.name }), 'loading', 60000);
+      let res = await send(false);
+      let data = await res.json().catch(() => null);
+      if (res.status === 409 && data?.code === 'exists') {
+        const answer = await requestInlineDialog('confirm', { title: t('fileReplaceTitle', { name: file.name }), message: t('fileReplaceMessage') });
+        if (answer.confirmed !== true) continue;
+        res = await send(true);
+        data = await res.json().catch(() => null);
+      }
+      if (!res.ok) {
+        const reason = data?.code === 'too_large' ? t('fileTooLarge', { limit: Math.round((data.limit || 0) / 1048576) })
+          : data?.code === 'bad_name' ? t('fileBadName')
+          : data?.error || `HTTP ${res.status}`;
+        showToast(`${t('fileUploadFailed', { name: file.name })}: ${reason}`, 'error', 5200);
+        continue;
+      }
+      done++;
+    } catch (error) {
+      showToast(`${t('fileUploadFailed', { name: file.name })}: ${error.message}`, 'error', 5200);
+    }
+  }
+  if (done > 0) {
+    showToast(t('fileUploaded', { n: done }), 'success', 2400);
+    await fileBrowser.load(fileBrowser.currentPath);
+  }
+}
+
+const fileUploadInput = document.getElementById('file-upload-input');
+document.getElementById('file-sidebar-upload')?.addEventListener('click', () => fileUploadInput?.click());
+fileUploadInput?.addEventListener('change', () => {
+  const files = [...fileUploadInput.files];
+  fileUploadInput.value = '';
+  if (files.length) void uploadFiles(files, fileBrowser.currentPath);
 });
 
 fileSidebarToggle.addEventListener('click', () => {

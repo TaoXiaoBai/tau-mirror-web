@@ -23,6 +23,8 @@ import { createFileMetaCache, mapLimit, readSessionHead, compileSearchQuery, sea
 import { leanMessage, leanAssistantEvent } from "../lib/slim-message.mjs";
 import { readSessionTail, readSessionTailSync } from "../lib/session-tail.mjs";
 import { rolloverSession } from "../lib/session-rollover.mjs";
+import { RAW_TYPES, fileKind, languageFor, parseRange, readTextPreview, safeUploadName } from "../lib/file-preview.mjs";
+import { docxPreview } from "../lib/docx-preview.mjs";
 import { addWorktree, findRepo, listBranches, listWorktrees, removeWorktree, repoName, samePath as sameFolder, suggestWorktreePath } from "../lib/git-worktrees.mjs";
 
 // Load tau settings from ~/.pi/agent/settings.json (falls back to env vars)
@@ -3876,6 +3878,18 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
       return;
     }
 
+    // File viewer: what a file is, its text, its bytes, a Word preview, and
+    // where a reference from the conversation points.
+    const fileAction = /^\/api\/file\/(info|text|raw|docx|resolve)(?:\?|$)/.exec(urlPath)?.[1];
+    if (fileAction && (req.method === "GET" || (fileAction === "raw" && req.method === "HEAD"))) {
+      await handleFileRequest(req, res, fileAction);
+      return;
+    }
+    if ((urlPath === "/api/files/upload" || urlPath.startsWith("/api/files/upload?")) && req.method === "POST") {
+      await handleFileUpload(req, res);
+      return;
+    }
+
     // File preview — serve image bytes for thumbnail display in the browser
     if ((urlPath === "/api/file/preview" || urlPath.startsWith("/api/file/preview?")) && req.method === "GET") {
       const previewUrl = new URL(`http://localhost${req.url}`);
@@ -4588,6 +4602,163 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     "venv", ".venv", "env", ".env.local",
     ".pi", "coverage", ".nyc_output", ".parcel-cache",
   ]);
+
+  // ── File viewer and uploads ───────────────────────────────────────────
+  const MAX_DOCX_BYTES = 40 * 1024 * 1024;
+  const MAX_UPLOAD_BYTES = Math.max(1, Number(process.env.TAU_UPLOAD_MAX_MB) || 200) * 1024 * 1024;
+
+  function sendJson(res: http.ServerResponse, status: number, body: any): void {
+    res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
+  }
+
+  /** A path as the model writes it ("src/app.ts", "./a/b.md", "app.ts") to a file in the workspace. */
+  async function resolveFileReference(reference: string): Promise<{ path: string; matches: number } | null> {
+    const cleaned = String(reference || "").trim().replace(/^file:\/\//, "").replace(/^\.\//, "");
+    if (!cleaned || cleaned.length > 1024) return null;
+    const root = workspaceRoot();
+    const direct = resolveAllowedWorkspacePath(path.isAbsolute(cleaned) ? cleaned : path.join(root, cleaned), "file");
+    if (direct) return { path: direct, matches: 1 };
+    if (path.isAbsolute(cleaned)) return null;
+    // Not at that exact place: look for files whose path ends with it.
+    const wanted = cleaned.replace(/\\/g, "/").toLowerCase();
+    const { files } = await findWorkspaceFiles(path.basename(cleaned), 200);
+    const hits = files.filter((file) => { const lower = file.toLowerCase(); return lower === wanted || lower.endsWith(`/${wanted}`); })
+      .sort((a, b) => a.length - b.length);
+    if (hits.length === 0) return null;
+    const found = resolveAllowedWorkspacePath(path.join(root, hits[0]), "file");
+    return found ? { path: found, matches: hits.length } : null;
+  }
+
+  async function handleFileRequest(req: http.IncomingMessage, res: http.ServerResponse, action: string): Promise<void> {
+    try {
+      const query = new URL(`http://localhost${req.url}`).searchParams;
+      if (action === "resolve") {
+        const found = await resolveFileReference(query.get("ref") || "");
+        return found ? sendJson(res, 200, found) : sendJson(res, 404, { error: "No such file in the workspace" });
+      }
+      const filePath = resolveAllowedWorkspacePath(query.get("path") || "", "file");
+      if (!filePath) return sendJson(res, 404, { error: "No such file in the workspace" });
+      const stat = fs.statSync(filePath);
+      const name = path.basename(filePath);
+
+      if (action === "info") {
+        return sendJson(res, 200, {
+          path: filePath,
+          name,
+          relative: path.relative(workspaceRoot(), filePath).replace(/\\/g, "/"),
+          size: stat.size,
+          mtime: stat.mtimeMs,
+          kind: fileKind(name),
+          language: languageFor(name),
+        });
+      }
+
+      if (action === "text") {
+        const preview = await readTextPreview(filePath);
+        return sendJson(res, 200, { ...preview, mtime: preview.mtimeMs, language: languageFor(name) });
+      }
+
+      if (action === "docx") {
+        if (stat.size > MAX_DOCX_BYTES) return sendJson(res, 413, { error: "The document is too large to preview" });
+        try {
+          return sendJson(res, 200, { ...docxPreview(await fs.promises.readFile(filePath)), size: stat.size, mtime: stat.mtimeMs });
+        } catch (e: any) {
+          return sendJson(res, 422, { error: e?.message || "This document could not be read" });
+        }
+      }
+
+      // raw: the file's bytes. Only types a browser displays on its own are
+      // served inline, each as exactly its own type; everything else is a
+      // download. A workspace can hold anything, including HTML and SVG with
+      // scripts, and nothing from it may run as part of this page.
+      const extension = path.extname(name).slice(1).toLowerCase();
+      const type = query.get("download") === "1" ? undefined : (RAW_TYPES as Record<string, string>)[extension];
+      const headers: Record<string, string | number> = {
+        "Content-Type": type || "application/octet-stream",
+        "Content-Disposition": `${type ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(name)}`,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+        "Last-Modified": stat.mtime.toUTCString(),
+      };
+      // The built-in PDF viewer does not start inside a sandbox; a PDF cannot
+      // script this page. Everything else is shown without any privileges.
+      headers["Content-Security-Policy"] = type === "application/pdf" ? "default-src 'none'; style-src 'unsafe-inline'; object-src 'self'; plugin-types application/pdf" : "sandbox; default-src 'none'; style-src 'unsafe-inline'";
+      const range = parseRange(String(req.headers.range || ""), stat.size);
+      if (range === "unsatisfiable") {
+        res.writeHead(416, { "Content-Range": `bytes */${stat.size}`, "Cache-Control": "no-store" });
+        res.end();
+        return;
+      }
+      const start = range ? range.start : 0;
+      const end = range ? range.end : stat.size - 1;
+      if (range) headers["Content-Range"] = `bytes ${start}-${end}/${stat.size}`;
+      headers["Content-Length"] = stat.size === 0 ? 0 : end - start + 1;
+      res.writeHead(range ? 206 : 200, headers);
+      if (req.method === "HEAD" || stat.size === 0) { res.end(); return; }
+      const stream = fs.createReadStream(filePath, { start, end });
+      stream.on("error", () => res.destroy());
+      stream.pipe(res);
+    } catch (e: any) {
+      if (!res.headersSent) sendJson(res, 500, { error: e?.message || "file_request_failed" });
+      else res.destroy();
+    }
+  }
+
+  /** One file per request, as the raw body: POST /api/files/upload?dir=…&name=…[&overwrite=1] */
+  async function handleFileUpload(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const query = new URL(`http://localhost${req.url}`).searchParams;
+    const dir = resolveAllowedWorkspacePath(query.get("dir") || workspaceRoot(), "directory");
+    const name = safeUploadName(query.get("name"));
+    if (!dir) { req.resume(); return sendJson(res, 403, { error: "That folder is outside the workspace", code: "outside" }); }
+    if (!name) { req.resume(); return sendJson(res, 400, { error: "That file name cannot be used", code: "bad_name" }); }
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > MAX_UPLOAD_BYTES) {
+      req.resume();
+      return sendJson(res, 413, { error: "The file is too large", code: "too_large", limit: MAX_UPLOAD_BYTES });
+    }
+    const target = path.join(dir, name);
+    let exists = false;
+    try { exists = !!fs.lstatSync(target); } catch {}
+    if (exists && query.get("overwrite") !== "1") { req.resume(); return sendJson(res, 409, { error: "A file with that name already exists", code: "exists" }); }
+    if (exists && fs.lstatSync(target).isDirectory()) { req.resume(); return sendJson(res, 409, { error: "A folder with that name already exists", code: "is_folder" }); }
+
+    // Written next to the destination and moved into place when complete, so
+    // a failed upload never leaves half a file under the real name.
+    const temporary = path.join(dir, `.${name}.${randomBytes(4).toString("hex")}.uploading`);
+    let received = 0;
+    let failed: { status: number; body: any } | null = null;
+    const out = fs.createWriteStream(temporary, { flags: "wx" });
+    const cleanup = () => { try { fs.unlinkSync(temporary); } catch {} };
+    await new Promise<void>((resolve) => {
+      req.on("data", (chunk: Buffer) => {
+        received += chunk.length;
+        if (received > MAX_UPLOAD_BYTES && !failed) {
+          failed = { status: 413, body: { error: "The file is too large", code: "too_large", limit: MAX_UPLOAD_BYTES } };
+          req.unpipe(out);
+          out.destroy();
+          req.resume();
+        }
+      });
+      req.on("aborted", () => { failed ||= { status: 400, body: { error: "The upload was interrupted", code: "aborted" } }; out.destroy(); resolve(); });
+      out.on("error", (error: any) => { failed ||= { status: 500, body: { error: error?.message || "write_failed" } }; resolve(); });
+      out.on("close", () => resolve());
+      req.pipe(out);
+    });
+    if (failed) {
+      cleanup();
+      if (!res.headersSent && !res.destroyed) sendJson(res, (failed as any).status, (failed as any).body);
+      return;
+    }
+    try {
+      fs.renameSync(temporary, target);
+    } catch (e: any) {
+      cleanup();
+      return sendJson(res, 500, { error: e?.message || "rename_failed" });
+    }
+    fileIndexCache = null;
+    sendJson(res, 200, { path: target, name, size: received, replaced: exists });
+  }
 
   // ── Git worktrees ─────────────────────────────────────────────────────
   // Folders that have sessions; a worktree request must name a repository
