@@ -20,3 +20,20 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm ci
       - run: npm test
+
+  # The container image builds and its hub answers.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t tau .
+      - name: Start the hub in a container and ask it
+        run: |
+          docker run -d --name tau -p 3000:3000 -e TAU_HUB_TOKEN=ci-token tau
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:3000/hub/health && break; sleep 1; done
+          curl -sf http://127.0.0.1:3000/hub/health
+          docker exec tau node /opt/tau/bin/tau.mjs status
+          # A name the hub was not told about is refused.
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: elsewhere.example' http://127.0.0.1:3000/hub/health)" = 403
+          docker stop tau
+          test "$(docker inspect --format '{{.State.ExitCode}}' tau)" = 0

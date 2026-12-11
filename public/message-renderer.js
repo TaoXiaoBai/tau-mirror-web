@@ -181,7 +181,7 @@ export class MessageRenderer {
         const img = document.createElement('img');
         img.className = 'message-image';
         img.src = src;
-        img.alt = '已添加的图片';
+        img.alt = t('addedImage');
         img.loading = 'lazy';
         imagesEl.appendChild(img);
       }
@@ -195,7 +195,7 @@ export class MessageRenderer {
     div.appendChild(contentEl);
     const copyBtn = document.createElement('button');
     copyBtn.className = 'message-copy-btn';
-    copyBtn.setAttribute('aria-label', '复制消息');
+    copyBtn.setAttribute('aria-label', t('copyMessage'));
     copyBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
     div.appendChild(copyBtn);
     // Edit this message in place: the page listens for the event and asks Pi
@@ -284,7 +284,7 @@ export class MessageRenderer {
     div.innerHTML = `
       <div class="message-content${streamingClass}">${contentHtml}</div>
       ${usageHtml}
-      ${!isStreaming ? '<button class="message-copy-btn" aria-label="复制消息"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>' : ''}
+      ${!isStreaming ? `<button class="message-copy-btn" aria-label="${this.escapeHtml(t('copyMessage'))}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>` : ''}
     `;
 
     if (!isStreaming) {

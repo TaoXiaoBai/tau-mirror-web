@@ -30,6 +30,30 @@ addStrings({
     fileEmptyDocument: "文档里没有文字。",
     fileDocumentTruncated: "文档较长，只显示了开头部分。",
   },
+  ko: {
+    fileViewer: "파일 뷰어",
+    fileDownload: "다운로드",
+    fileShowSource: "원본",
+    fileShowPreview: "미리 보기",
+    fileTruncated: "앞부분만 표시합니다. 전체 파일은 {size}입니다.",
+    fileRefreshed: "방금 업데이트됨",
+    fileNoPreview: "이 종류의 파일은 미리 볼 수 없습니다. 다운로드해서 확인하세요.",
+    fileOpenFailed: "파일을 열지 못했습니다",
+    fileEmptyDocument: "문서에 텍스트가 없습니다.",
+    fileDocumentTruncated: "문서가 길어 앞부분만 표시합니다.",
+  },
+  'zh-TW': {
+    fileViewer: "檔案檢視",
+    fileDownload: "下載",
+    fileShowSource: "原始碼",
+    fileShowPreview: "預覽",
+    fileTruncated: "只顯示了開頭部分。整個檔案有 {size}。",
+    fileRefreshed: "剛剛已更新",
+    fileNoPreview: "這種檔案無法預覽，可以點「下載」取回。",
+    fileOpenFailed: "開啟檔案失敗",
+    fileEmptyDocument: "文件裡沒有文字。",
+    fileDocumentTruncated: "文件較長，只顯示了開頭部分。",
+  },
 });
 import { withBase } from './base.js';
 import { renderMarkdown } from './markdown.js';

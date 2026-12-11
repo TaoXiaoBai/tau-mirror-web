@@ -224,3 +224,11 @@ textarea.ext-field { resize: vertical; font-family: var(--font-mono); font-size:
 .ext-status-list { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; margin: 0; font-size: 12.5px; }
 .ext-status-list dt { color: var(--text-dim); } .ext-status-list dd { margin: 0; color: var(--text-primary); overflow-wrap: anywhere; }
 @media (max-width: 768px) { .ext-panel { width: 100vw; border-left: 0; } .ext-btn { min-height: 36px; } }
+
+/* ── Settings: sending and network ───────────────────────────────────── */
+.adv-section + .adv-section { margin-top: 26px; }
+.adv-section .pkg-title { margin-bottom: 10px; }
+.adv-row { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+.adv-label { font-size: 12.5px; color: var(--text-secondary); }
+.adv-row .adv-select { width: 100%; max-width: 100%; padding: 7px 8px; font-size: 13px; }
+.adv-section > .acct-btn { margin-top: 10px; }

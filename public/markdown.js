@@ -141,7 +141,7 @@ export function renderMarkdown(text) {
       const block = codeBlocks[parseInt(codeMatch[1])];
       const langLabel = block.lang || 'code';
       html += `<div class="code-block-wrapper">`;
-      html += `<div class="code-block-header"><span>${escapeHtml(langLabel)}</span><button class="copy-btn" onclick="copyCode(this)">${escapeHtml(t('copyCode'))}</button></div>`;
+      html += `<div class="code-block-header"><span>${escapeHtml(langLabel)}</span><button class="copy-btn" data-i18n="copyCode" onclick="copyCode(this)">${escapeHtml(t('copyCode'))}</button></div>`;
       html += `<pre><code${block.lang ? ` data-lang="${escapeHtml(block.lang)}"` : ''}>${escapeHtml(block.code)}</code></pre></div>`;
       continue;
     }

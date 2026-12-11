@@ -1120,3 +1120,50 @@ a.file-ref:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px
 /* The button that opens the extension panel (the panel itself is in panes.css). */
 #ext-panel-toggle { position: relative; }
 #ext-panel-toggle[hidden] { display: none !important; }
+
+/* ── Folded tool steps ───────────────────────────────────────────────── */
+/* The wrapper takes the place of its steps in the list; its body lays them
+   out as the list would (see .history-page). */
+.tool-steps { display: flex; flex-direction: column; gap: inherit; align-items: stretch; width: 100%; flex: 0 0 auto; }
+.tool-steps-body { display: flex; flex-direction: column; gap: inherit; align-items: stretch; width: 100%; }
+.tool-steps-body[hidden] { display: none; }
+.tool-steps-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; width: 100%; max-width: var(--tau-reading-width); margin: 0 auto; padding: 6px 10px; border: 0; border-radius: 8px; background: none; font: inherit; font-size: 12.5px; text-align: left; color: var(--text-secondary); cursor: pointer; }
+.tool-steps-summary::before { content: ""; align-self: center; width: 0; height: 0; border-left: 5px solid currentColor; border-top: 4px solid transparent; border-bottom: 4px solid transparent; opacity: 0.6; transition: transform 0.12s ease; }
+.tool-steps.open > .tool-steps-summary::before { transform: rotate(90deg); }
+.tool-steps-summary:hover { background: var(--tau-surface-hover); color: var(--text-primary); }
+.tool-steps-summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.tool-steps-count { font-weight: 600; color: var(--text-primary); }
+.tool-steps-detail { color: var(--text-dim); font-family: var(--font-mono); font-size: 11.5px; overflow-wrap: anywhere; }
+.tool-steps-cost { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+@media (prefers-reduced-motion: reduce) { .tool-steps-summary::before { transition: none; } }
+.history-page .tool-steps-body > .message.history,
+.history-page .tool-steps-body > .tool-card.history { content-visibility: visible; }
+
+/* ── Session list: by project or by date ─────────────────────────────── */
+.session-sort { display: flex; gap: 2px; margin: 6px 10px 2px; padding: 2px; border-radius: 8px; background: var(--tau-surface); flex-shrink: 0; }
+.session-sort-btn { flex: 1; min-height: 24px; padding: 2px 8px; border: 0; border-radius: 6px; background: none; color: var(--text-secondary); font: inherit; font-size: 12px; cursor: pointer; }
+.session-sort-btn:hover { color: var(--text-primary); }
+.session-sort-btn[aria-pressed="true"] { background: var(--tau-surface-strong); color: var(--text-primary); font-weight: 600; box-shadow: 0 0 0 1px var(--border); }
+.session-sort-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.date-header { cursor: default; }
+.session-project { color: var(--text-dim); }
+@media (max-width: 768px) { .session-sort-btn { min-height: 32px; } }
+
+/* ── Changes: old and new side by side ───────────────────────────────── */
+.git-split { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr); font-family: var(--font-mono); font-size: 12px; line-height: 1.55; padding-bottom: 12px; }
+.git-split-hunk { grid-column: 1 / -1; margin-top: 6px; padding: 0 16px; color: var(--hl-meta); background: var(--bg-glass); white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.git-split-n { padding: 0 8px 0 12px; text-align: right; color: var(--text-dim); user-select: none; font-variant-numeric: tabular-nums; }
+.git-split-text { padding: 0 10px 0 4px; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.git-split-text.left { border-right: 1px solid var(--border); }
+.git-split-n.add, .git-split-text.add { background: var(--hl-add-bg); }
+.git-split-n.del, .git-split-text.del { background: var(--hl-del-bg); }
+.git-split-n.none, .git-split-text.none { background: var(--tau-surface); }
+/* Two columns need room; on a narrow screen the one-column view is used. */
+@media (max-width: 900px) { .git-view-btn { display: none; } }
+
+/* Which occasions notify: a quieter row under the notification switch. */
+.settings-subrow { align-items: flex-start; padding-top: 0; }
+.settings-subrow[hidden] { display: none; }
+.settings-subrow .settings-label { color: var(--text-secondary); font-size: 12.5px; }
+.settings-checks { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--text-primary); }
+.settings-checks label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }

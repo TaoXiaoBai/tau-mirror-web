@@ -496,6 +496,24 @@ const en = {
   refShortened: "shortened",
   refShow: "Show what the model was given",
   refHide: "Hide",
+  modelSwitchedPlanFailed: "Switched to {name}, but the plan could not be resumed: {warning}",
+  modelSwitchedPlanResumed: "Switched to {name}; continuing the plan from its unfinished step",
+  thinkingSetPlanFailed: "Thinking level is now {level}, but the plan could not be resumed: {warning}",
+  thinkingSetPlanResumed: "Stopped the earlier request and changed the thinking level; continuing the plan",
+  thinkingSetStopped: "Stopped the current reply; thinking level: {level}",
+  readingSession: "Reading the session…",
+  hubUpdate: "Tau {latest} is available (this is {current}). Run \"tau update\" on this computer, then restart the hub.",
+  gitViewSplit: "Side by side",
+  gitViewUnified: "One column",
+  sessionSort: "Arrange sessions",
+  sortByProject: "By project",
+  sortByDate: "By date",
+  dateToday: "Today",
+  dateYesterday: "Yesterday",
+  dateWeek: "Last 7 days",
+  dateMonth: "Last 30 days",
+  dateOlder: "Earlier",
+  foldSteps: "Fold the tool steps of finished turns",
   editFromHere: "Edit from here",
   branchEditing: "Back to just before this message. Edit it and send: this session continues as a new branch, and the earlier one is kept.",
   branchBusy: "Wait until the current response has finished",
@@ -575,6 +593,12 @@ const en = {
   loading: "Loading…",
   settingsSubtitleAccounts: "Sign in to providers and test models",
   settingsSubtitlePackages: "Pi packages and the skills the model can use",
+  settingsTabAdvanced: "Sending and network",
+  settingsSubtitleAdvanced: "Messages sent while Pi works, and the proxy",
+  notifyKinds: "Notify about",
+  notifyKindFinished: "finished answers",
+  notifyKindQuestion: "questions for me",
+  notifyKindError: "errors",
   settingsTabGeneral: "General",
   settingsTabAccounts: "Accounts and models",
   settingsTabPackages: "Packages and skills",
@@ -636,6 +660,10 @@ const en = {
   longSessionLater: "Not now",
   compactSummaryShow: "Show summary",
   compactSummaryHide: "Hide summary",
+  thinkingSetting: "Setting {level}…",
+  thinkingSet: "Thinking level: {level}",
+  extPanelOpen: "Extension panel",
+  settingsSections: "Settings sections",
 };
 
 const zh = {
@@ -1129,6 +1157,24 @@ const zh = {
   refShortened: "已缩短",
   refShow: "查看交给模型的内容",
   refHide: "收起",
+  modelSwitchedPlanFailed: "已切换到 {name}，但计划自动续接失败：{warning}",
+  modelSwitchedPlanResumed: "已切换到 {name}，正在从未完成步骤继续计划",
+  thinkingSetPlanFailed: "思考强度已切换为 {level}，但计划自动续接失败：{warning}",
+  thinkingSetPlanResumed: "已中断旧请求并切换思考强度，正在继续计划",
+  thinkingSetStopped: "已停止当前回复；思考强度：{level}",
+  readingSession: "正在读取会话…",
+  hubUpdate: "Tau {latest} 已发布（当前是 {current}）。在这台电脑上运行 tau update，然后重启 Hub。",
+  gitViewSplit: "左右并排",
+  gitViewUnified: "单栏",
+  sessionSort: "会话排列方式",
+  sortByProject: "按项目",
+  sortByDate: "按日期",
+  dateToday: "今天",
+  dateYesterday: "昨天",
+  dateWeek: "过去 7 天",
+  dateMonth: "过去 30 天",
+  dateOlder: "更早",
+  foldSteps: "回答完成后折叠工具步骤",
   editFromHere: "从此处编辑",
   branchEditing: "已回到这条消息之前。修改后发送，会在当前会话里分出新的一支，原来那一支仍然保留。",
   branchBusy: "请等当前回复结束",
@@ -1208,6 +1254,12 @@ const zh = {
   loading: "加载中…",
   settingsSubtitleAccounts: "登录供应商、测试模型",
   settingsSubtitlePackages: "Pi 插件包，以及模型可以用的技能",
+  settingsTabAdvanced: "发送与网络",
+  settingsSubtitleAdvanced: "Pi 工作时发出的消息，以及网络代理",
+  notifyKinds: "通知这些情况",
+  notifyKindFinished: "回答完成",
+  notifyKindQuestion: "需要我回应",
+  notifyKindError: "出错",
   settingsTabGeneral: "通用",
   settingsTabAccounts: "账号与模型",
   settingsTabPackages: "插件与技能",
@@ -1269,19 +1321,39 @@ const zh = {
   longSessionLater: "暂不",
   compactSummaryShow: "查看摘要",
   compactSummaryHide: "收起摘要",
+  thinkingSetting: "正在设置为 {level}…",
+  thinkingSet: "思考强度：{level}",
+  extPanelOpen: "扩展面板",
+  settingsSections: "设置分类",
 };
 
 const DICTS = { en, zh };
 const listeners = new Set();
 
+// Every interface language. English and Simplified Chinese are part of this
+// file; the others are files of their own under locales/, fetched when that
+// language is the one in use, so nobody downloads languages they do not read.
+export const LOCALES = ['en', 'zh', 'zh-TW', 'ko'];
+const LOCALE_FILES = { 'zh-TW': './locales/zh-TW.js', ko: './locales/ko.js' };
+// Where a string is looked up when a language does not have it, before English.
+const FALLBACK = { 'zh-TW': 'zh' };
+const HTML_LANG = { en: 'en', zh: 'zh-CN', 'zh-TW': 'zh-TW', ko: 'ko' };
+const loadedLocales = new Set(['en', 'zh']);
+
 function detectSystemLocale() {
-  const langs = [...(navigator.languages || []), navigator.language, navigator.userLanguage].filter(Boolean);
-  return langs.some((item) => String(item).toLowerCase().startsWith('zh')) ? 'zh' : 'en';
+  const langs = [...(navigator.languages || []), navigator.language, navigator.userLanguage].filter(Boolean).map((item) => String(item).toLowerCase());
+  // Chinese anywhere in the list wins, as it always has; its first entry
+  // says which script.
+  const chinese = langs.find((item) => item.startsWith('zh'));
+  if (chinese) return /^zh-(tw|hk|mo)\b|hant/.test(chinese) ? 'zh-TW' : 'zh';
+  // Otherwise the first language in the list that the page has.
+  const first = langs.find((item) => item.startsWith('ko') || item.startsWith('en'));
+  return first?.startsWith('ko') ? 'ko' : 'en';
 }
 
 export function getLocalePreference() {
   const saved = localStorage.getItem(STORAGE_KEY);
-  if (saved === 'en' || saved === 'zh' || saved === 'auto') return saved;
+  if (saved === 'auto' || LOCALES.includes(saved)) return saved;
   return 'auto';
 }
 
@@ -1290,6 +1362,32 @@ export function getLocale() {
   return pref === 'auto' ? detectSystemLocale() : pref;
 }
 
+/** Fetch a language's table if it lives in its own file and is not here yet. */
+async function loadLocale(locale) {
+  const file = LOCALE_FILES[locale];
+  if (!file || loadedLocales.has(locale)) return;
+  try {
+    const module = await import(file);
+    // Parts of the page may have added their own strings for it already.
+    DICTS[locale] = Object.assign(module.default, DICTS[locale] || {});
+    loadedLocales.add(locale);
+  } catch {
+    // Offline or blocked: the fallback language is shown instead.
+  }
+}
+/**
+ * Settles when the strings of the language in use are there. boot.js waits
+ * for it before it starts the page.
+ */
+export const localeReady = loadLocale(getLocale()).then(() => {
+  // A page that started without waiting (an older index.html still in a
+  // cache) is put right as soon as the strings arrive.
+  if (LOCALE_FILES[getLocale()] && listeners.size) {
+    applyDomTranslations();
+    listeners.forEach((fn) => fn(getLocale()));
+  }
+});
+
 /**
  * Add strings to the tables. Parts of the page that load on first use bring
  * their own text this way instead of making every visit download it.
@@ -1297,14 +1395,13 @@ export function getLocale() {
  */
 export function addStrings(tables) {
   for (const [locale, table] of Object.entries(tables)) {
-    if (DICTS[locale]) Object.assign(DICTS[locale], table);
+    if (LOCALES.includes(locale)) DICTS[locale] = Object.assign(DICTS[locale] || {}, table);
   }
 }
 
 export function t(key, vars = {}) {
   const locale = getLocale();
-  const table = DICTS[locale] || en;
-  let text = table[key] ?? en[key] ?? key;
+  let text = DICTS[locale]?.[key] ?? DICTS[FALLBACK[locale]]?.[key] ?? en[key] ?? key;
   for (const [name, value] of Object.entries(vars)) {
     text = text.replaceAll(`{${name}}`, String(value ?? ''));
   }
@@ -1312,7 +1409,7 @@ export function t(key, vars = {}) {
 }
 
 export function applyDomTranslations(root = document) {
-  document.documentElement.lang = getLocale() === 'zh' ? 'zh-CN' : 'en';
+  document.documentElement.lang = HTML_LANG[getLocale()] || 'en';
   document.title = t('title');
   root.querySelectorAll('[data-i18n]').forEach((el) => {
     el.textContent = t(el.dataset.i18n);
@@ -1329,10 +1426,20 @@ export function applyDomTranslations(root = document) {
 }
 
 export function setLocalePreference(pref) {
-  if (pref === 'en' || pref === 'zh') localStorage.setItem(STORAGE_KEY, pref);
-  else localStorage.setItem(STORAGE_KEY, 'auto');
-  applyDomTranslations();
-  listeners.forEach((fn) => fn(getLocale()));
+  localStorage.setItem(STORAGE_KEY, LOCALES.includes(pref) ? pref : 'auto');
+  const apply = () => {
+    applyDomTranslations();
+    listeners.forEach((fn) => fn(getLocale()));
+  };
+  const locale = getLocale();
+  // A language kept in its own file is fetched first; the others apply at once.
+  if (LOCALE_FILES[locale] && !loadedLocales.has(locale)) void loadLocale(locale).then(apply);
+  else apply();
+}
+
+/** For tests: the strings of one language as they are now. */
+export function localeTable(locale) {
+  return DICTS[locale] || null;
 }
 
 export function onLocaleChange(fn) {

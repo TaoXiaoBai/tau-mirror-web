@@ -1,7 +1,7 @@
 // Tau Service Worker — minimal, just enables PWA install
 // No aggressive caching since Tau connects to a live local server
 
-const CACHE_NAME = 'tau-v46';
+const CACHE_NAME = 'tau-v47';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -19,6 +19,7 @@ self.addEventListener('install', (event) => {
       '/git-panel.js',
       '/file-browser.js',
       '/launcher.js',
+      '/boot.js',
       '/app.js',
       '/i18n.js',
       '/state.js',
@@ -59,8 +60,17 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/ws')) return;
   if (url.pathname.startsWith('/hub/') || url.pathname.startsWith('/w/')) return;
 
+  // The file of the interface language in use is kept as it goes by, so the
+  // page still has its strings offline. The other languages are never fetched.
+  const keep = url.pathname.startsWith('/locales/');
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request).then((cached) => {
+    fetch(event.request).then((response) => {
+      if (keep && response.ok) {
+        const copy = response.clone();
+        event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy)));
+      }
+      return response;
+    }).catch(() => caches.match(event.request).then((cached) => {
       return cached || new Response('Tau is offline — start your pi session to connect.', {
         status: 503,
         headers: { 'Content-Type': 'text/plain' },

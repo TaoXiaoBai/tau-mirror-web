@@ -372,6 +372,8 @@ if (params.has('gone')) {
 try {
   const info = await api('/hub/info');
   home = info.home || '';
+  // The hub looked for a newer version when it started.
+  if (info.update?.latest) showNotice(t('hubUpdate', { latest: info.update.latest, current: info.update.current || info.version }), 'info');
 } catch { /* dashboard still works without the home shortcut */ }
 
 renderRunning();

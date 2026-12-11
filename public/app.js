@@ -8,7 +8,7 @@ import { attachComposerAutocomplete } from './autocomplete.js';
 import { createGitPanel } from './git-panel.js';
 import { createInlineThinkFilter } from './thinking.js';
 import { renderMarkdown } from './markdown.js';
-import { announce, notificationsEnabled, notificationsSupported, setNotificationsEnabled } from './notifications.js';
+import { announce, notificationsEnabled, notificationsSupported, notifyKinds, setNotificationsEnabled, setNotifyKind } from './notifications.js';
 import { WebSocketClient } from './websocket-client.js';
 import { StateManager } from './state.js';
 import { MessageRenderer } from './message-renderer.js';
@@ -68,6 +68,15 @@ const abortBtn = document.getElementById('abort-btn');
 const statusIndicator = document.getElementById('status-indicator');
 const statusText = document.getElementById('status-text');
 const sidebarEl = document.getElementById('sidebar');
+// The session list: by project folder, or by date.
+const sessionSortButtons = [...document.querySelectorAll('.session-sort-btn')];
+function syncSessionSort() {
+  for (const button of sessionSortButtons) button.setAttribute('aria-pressed', String(button.dataset.sort === sidebar.sortMode));
+}
+for (const button of sessionSortButtons) {
+  button.addEventListener('click', () => { sidebar.setSortMode(button.dataset.sort); syncSessionSort(); });
+}
+syncSessionSort();
 const sidebarToggle = document.getElementById('sidebar-toggle');
 const sidebarOverlay = document.getElementById('sidebar-overlay');
 
@@ -135,6 +144,13 @@ onLocaleChange(() => {
   updatePlanModeBtn();
   refreshStatusPresentation();
   updateTabTitle();
+  // What is already on screen: the session list, tool cards, folded steps.
+  sidebar.render();
+  toolCardRenderer.relabelStatuses();
+  for (const button of document.querySelectorAll('.message-copy-btn')) button.setAttribute('aria-label', t('copyMessage'));
+  if (document.querySelector('.tool-steps')) {
+    void import('./tool-steps.js').then(({ refreshGroup }) => document.querySelectorAll('.tool-steps').forEach(refreshGroup));
+  }
 });
 const historyResumeBar = document.getElementById('history-resume-bar');
 const historyResumeBtn = document.getElementById('history-resume-btn');
@@ -567,9 +583,8 @@ fileSidebarUp.addEventListener('click', () => {
 });
 
 fetch('/api/health').then(r => r.json()).then(data => {
-  const names = { win32: '资源管理器', darwin: '访达', linux: '文件管理器' };
-  const name = names[data.platform] || 'file manager';
-  document.getElementById('file-sidebar-finder').title = `在 ${name} 中打开`; 
+  const names = { win32: t('explorer'), darwin: t('finder') };
+  document.getElementById('file-sidebar-finder').title = t('openIn', { name: names[data.platform] || t('fileManager') });
 }).catch(() => {});
 
 document.getElementById('file-sidebar-finder').addEventListener('click', () => {
@@ -997,7 +1012,7 @@ wsClient.addEventListener('pong', (event) => {
 
 wsClient.addEventListener('reconnectFailed', () => {
   updateConnectionStatus('disconnected');
-  showToast('暂时无法连接 Pi，请刷新页面重试', 'error', 5000);
+  showToast(t('errConnectPi'), 'error', 5000);
 });
 
 wsClient.addEventListener('rpcEvent', (e) => {
@@ -1035,6 +1050,7 @@ function handleRPCEvent(event) {
       // In a session that has branches, the message just sent may be where
       // one starts: learn its id and redraw the switches.
       if (branchPoints.length > 0) setTimeout(() => void syncBranchInfo(), 250);
+      scheduleStepFolding({ live: true });
       break;
     case 'branch_failed':
       showToast(`${t('branchFailed')}: ${humanizeError(event.error)}`, 'error', 5200);
@@ -1090,10 +1106,10 @@ function handleRPCEvent(event) {
       if (extensionSurfaceLoading) void extensionSurfaceLoading.then((surface) => surface.closeCard(event.id));
       break;
     case 'extension_error':
-      showToast(`扩展出错：${humanizeError(event.error)}`, 'error', 5000);
+      showToast(t('errExtension', { msg: humanizeError(event.error) }), 'error', 5000);
       break;
     case 'auto_retry_start':
-      showToast('请求失败，正在自动重试…', 'info', 3000);
+      showToast(t('retrying'), 'info', 3000);
       break;
     // Sign-in state or packages changed, here or in another tab.
     case 'provider_accounts_changed':
@@ -1105,7 +1121,7 @@ function handleRPCEvent(event) {
       break;
 
     case 'auto_retry_end':
-      if (event.success) showToast('自动重试成功', 'success', 2000);
+      if (event.success) showToast(t('retryOk'), 'success', 2000);
       else if (event.error || event.errorMessage) showChatError(event.error || event.errorMessage);
       break;
     case 'plan_mode_state':
@@ -1314,6 +1330,7 @@ function handleAgentEnd(event) {
       title: t(failed ? 'notifyErrorTitle' : 'notifyFinishedTitle'),
       body: failed ? String(last.errorMessage || '') : getMessageText(last).replace(/\s+/g, ' ').trim(),
       tag: 'tau-finished',
+      kind: failed ? 'error' : 'finished',
     });
   }
   // The agent is idle: a good moment to tidy long-lived lists.
@@ -1479,7 +1496,7 @@ function handleMessageUpdate(event) {
     const err = assistantMessageEvent.error || {};
     if (err.stopReason === 'aborted') return;
     discardEmptyStreamingBubble();
-    showChatError(err.errorMessage || err.message || '模型请求失败');
+    showChatError(err.errorMessage || err.message || t('errModelFail'));
     return;
   }
 
@@ -1545,6 +1562,7 @@ function handleMessageEnd(message) {
   }
 
   const usage = message?.usage || null;
+  if (message?.role === 'assistant') noteStepCost(message);
   if (currentStreamingElement) {
     settleInlineThink();
     flushStreamingDeltas();
@@ -1594,6 +1612,7 @@ function handleToolExecutionStart(event) {
   activeToolName = toolName || '';
   setWorkPhase('tool');
   toolCardRenderer.createToolCard(state.getToolExecution(toolCallId));
+  applyStepCost(toolCallId);
 }
 
 function applyToolExecutionUpdate(toolCallId, partialResult) {
@@ -1648,6 +1667,7 @@ function handleToolExecutionEnd(event) {
       status: 'pending',
     });
     toolCardRenderer.createToolCard(state.getToolExecution(toolCallId));
+  applyStepCost(toolCallId);
   }
   if (pendingToolUpdates.has(toolCallId)) {
     const partial = pendingToolUpdates.get(toolCallId);
@@ -1715,7 +1735,7 @@ function syncExtensionCards(cards) {
 
 function handleExtensionUIRequest(event) {
   const isQuestion = event.method === 'select' || event.method === 'confirm' || event.method === 'input' || event.method === 'editor';
-  if (isQuestion) announce({ title: t('notifyDialogTitle'), body: String(event.title || event.message || ''), tag: 'tau-dialog' });
+  if (isQuestion) announce({ title: t('notifyDialogTitle'), body: String(event.title || event.message || ''), tag: 'tau-dialog', kind: 'question' });
   switch (event.method) {
     case 'select':
     case 'confirm':
@@ -2075,13 +2095,27 @@ function sendMessage() {
   }
 
   if (state.isStreaming) {
-    queueLocalMessage(cmd, 'stream');
-    lastSentMessage = message;
-    return;
+    // What happens to a message sent while Pi is answering is a setting:
+    // wait here until the answer is done (the default), or hand it to Pi
+    // right away, to steer the current turn or to follow it.
+    const mode = busySendMode();
+    if (mode === 'queue') {
+      queueLocalMessage(cmd, 'stream');
+      lastSentMessage = message;
+      return;
+    }
+    cmd.streamingBehavior = mode;
   }
 
   lastSentMessage = message;
   void submitPrompt(cmd).then(ok => { if (!ok && lastSentMessage === message) lastSentMessage = null; });
+}
+
+function busySendMode() {
+  try {
+    const stored = localStorage.getItem('tau-busy-send');
+    return stored === 'steer' || stored === 'followUp' ? stored : 'queue';
+  } catch { return 'queue'; }
 }
 
 const queuedMessagesEl = document.getElementById('queued-messages');
@@ -2165,13 +2199,13 @@ const commandPaletteOverlay = document.getElementById('command-palette-overlay')
 const commandList = document.getElementById('command-list');
 
 const commands = [
-  { icon: '🗜️', label: '整理上下文', desc: '压缩较早内容，释放可用空间', action: () => rpcCommand({ type: 'compact' }, '正在整理上下文…') },
-  { icon: '📋', label: '导出 HTML', desc: '将当前会话保存为网页文件', action: () => rpcExportHtml() },
-  { icon: '📊', label: '会话统计', desc: '查看消息、工具与上下文用量', action: () => showSessionStats() },
+  { icon: '🗜️', get label() { return t('cmdCompact'); }, get desc() { return t('cmdCompactDesc'); }, action: () => rpcCommand({ type: 'compact' }, t('workCompacting')) },
+  { icon: '📋', get label() { return t('cmdExport'); }, get desc() { return t('cmdExportDesc'); }, action: () => rpcExportHtml() },
+  { icon: '📊', get label() { return t('cmdStats'); }, get desc() { return t('cmdStatsDesc'); }, action: () => showSessionStats() },
   { icon: '🌿', get label() { return t('forkAction'); }, get desc() { return t('forkActionDesc'); }, action: () => forkSession() },
   { icon: '🔀', get label() { return t('gitChangesAction'); }, get desc() { return t('gitChangesActionDesc'); }, action: () => gitPanel.open() },
-  { icon: '⬇️', label: '展开工具记录', desc: '展开本页所有工具调用', action: () => toolCardRenderer.expandAll() },
-  { icon: '⬆️', label: '收起工具记录', desc: '收起本页所有工具调用', action: () => toolCardRenderer.collapseAll() },
+  { icon: '⬇️', get label() { return t('cmdExpand'); }, get desc() { return t('cmdExpandDesc'); }, action: () => toolCardRenderer.expandAll() },
+  { icon: '⬆️', get label() { return t('cmdCollapse'); }, get desc() { return t('cmdCollapseDesc'); }, action: () => toolCardRenderer.collapseAll() },
 ];
 
 function openCommandPalette() {
@@ -2243,23 +2277,23 @@ async function refreshContextUsageAfterCompaction(expectedOperationId) {
 }
 
 async function rpcExportHtml() {
-  const data = await rpcCommand({ type: 'export_html' }, '正在导出…');
+  const data = await rpcCommand({ type: 'export_html' }, t('exporting'));
   if (data?.success && data.data?.path) {
-    showToast('会话已导出', 'success', 2600);
+    showToast(t('exported'), 'success', 2600);
   }
 }
 
 async function showSessionStats() {
-  const data = await rpcCommand({ type: 'get_session_stats' }, '正在读取统计…');
+  const data = await rpcCommand({ type: 'get_session_stats' }, t('readingStats'));
   if (data?.success && data.data) {
     const s = data.data;
     const lines = [
-      `📊 会话统计`,
-      `消息：${s.totalMessages}（你 ${s.userMessages}，Pi ${s.assistantMessages}）`,
-      `工具调用：${s.toolCalls}`,
+      `📊 ${t('statsTitle')}`,
+      t('statsMessages', { total: s.totalMessages, user: s.userMessages, assistant: s.assistantMessages }),
+      t('statsTools', { n: s.toolCalls }),
     ];
     if (s.tokens) {
-      lines.push(`上下文：约 ${(s.tokens.input / 1000).toFixed(1)}k tokens`);
+      lines.push(t('statsContext', { k: (s.tokens.input / 1000).toFixed(1) }));
     }
     messageRenderer.renderSystemMessage(lines.join('\n'));
   }
@@ -2395,10 +2429,10 @@ function formatProvider(provider) {
 }
 
 function formatModelName(model) {
-  if (!model) return '未知模型';
+  if (!model) return t('unknownModel');
   if (MODEL_LABELS[model.id]) return MODEL_LABELS[model.id];
   const name = model.name && model.name !== model.id ? model.name : model.id;
-  return String(name || '未知模型').replace(/^CC Switch CL\s*[·•-]\s*/i, '');
+  return String(name || t('unknownModel')).replace(/^CC Switch CL\s*[·•-]\s*/i, '');
 }
 
 function formatContextSize(value) {
@@ -2969,9 +3003,9 @@ function openModelDropdown() {
     updateModelLabel();
     const selectedName = formatModelName(knownSelected || selected);
     if (result.data?.resumeWarning) {
-      showToast(`已切换到 ${selectedName}，但计划自动续接失败：${result.data.resumeWarning}`, 'error', 5000);
+      showToast(t('modelSwitchedPlanFailed', { name: selectedName, warning: result.data.resumeWarning }), 'error', 5000);
     } else if (result.data?.resumedPlan) {
-      showToast(`已切换到 ${selectedName}，正在从未完成步骤继续计划`, 'success', 3600);
+      showToast(t('modelSwitchedPlanResumed', { name: selectedName }), 'success', 3600);
     } else {
       showToast(t('switchedTo', { name: selectedName }), 'success', 2600);
     }
@@ -3237,7 +3271,7 @@ function openThinkingMenu() {
   closePlanModeMenu();
   const model = getCurrentModel();
   if (model?.reasoning === false) {
-    showToast('当前模型为直答模式，无需设置思考强度', 'info', 2600);
+    showToast(t('noThinkNeeded'), 'info', 2600);
     return;
   }
   closeModelDropdown();
@@ -3253,7 +3287,7 @@ function openThinkingMenu() {
     item.innerHTML = `<span class="thinking-level-code">${levelCode}</span><span class="thinking-menu-copy"><strong>${level.label}</strong><small>${level.hint}</small></span><span class="thinking-check">${level.id === currentThinkingLevel ? '✓' : ''}</span>`;
     item.addEventListener('click', async () => {
       closeThinkingMenu();
-      const data = await rpcCommand({ type: 'set_thinking_level', level: level.id }, `正在设置为 ${levelCode}…`);
+      const data = await rpcCommand({ type: 'set_thinking_level', level: level.id }, t('thinkingSetting', { level: levelCode }));
       if (data?.success) {
         // Pi may clamp unsupported levels for a model. Display the effective
         // level returned by the backend, not merely the requested one.
@@ -3261,13 +3295,13 @@ function openThinkingMenu() {
         if (data.data?.planMode) applyPlanModeState(data.data.planMode);
         updateThinkingBtn();
         if (data.data?.resumeWarning) {
-          showToast(`思考强度已切换为 ${thinkingLevelDisplay(currentThinkingLevel)}，但计划自动续接失败：${data.data.resumeWarning}`, 'error', 5000);
+          showToast(t('thinkingSetPlanFailed', { level: thinkingLevelDisplay(currentThinkingLevel), warning: data.data.resumeWarning }), 'error', 5000);
         } else if (data.data?.interrupted && data.data?.resumedPlan) {
-          showToast(`已中断旧请求并切换思考强度，正在继续计划`, 'success', 3200);
+          showToast(t('thinkingSetPlanResumed'), 'success', 3200);
         } else if (data.data?.interrupted) {
-          showToast(`已停止当前回复；思考强度：${thinkingLevelDisplay(currentThinkingLevel)}`, 'success', 2800);
+          showToast(t('thinkingSetStopped', { level: thinkingLevelDisplay(currentThinkingLevel) }), 'success', 2800);
         } else {
-          showToast(`思考强度：${thinkingLevelDisplay(currentThinkingLevel)}`, 'success', 2200);
+          showToast(t('thinkingSet', { level: thinkingLevelDisplay(currentThinkingLevel) }), 'success', 2200);
         }
       }
     });
@@ -3669,7 +3703,7 @@ async function switchSession(sessionFile, session = null, project = null) {
     }
 
     if (sessionFile && session) {
-      messageRenderer.renderSystemMessage('正在读取会话…');
+      messageRenderer.renderSystemMessage(t('readingSession'));
 
       const dirName = project?.dirName;
       const file = session.file;
@@ -3732,12 +3766,12 @@ async function switchSession(sessionFile, session = null, project = null) {
 
       if (!res.ok) {
         const err = await res.json();
-        showToast(`切换会话失败：${humanizeError(err.error)}`, 'error', 4500);
+        showToast(t('sessionSwitchFail', { msg: humanizeError(err.error) }), 'error', 4500);
       }
     }
   } catch (error) {
     console.error('[App] Failed to switch session:', error);
-    showToast('切换会话失败，请稍后重试', 'error', 4500);
+    showToast(t('sessionSwitchFailShort'), 'error', 4500);
   }
 }
 
@@ -3804,7 +3838,7 @@ function handleMirrorSync(data) {
   if (historyResumeBtn) {
     historyResumeBtn.disabled = false;
     historyResumeBtn.removeAttribute('aria-busy');
-    historyResumeBtn.textContent = '继续对话';
+    historyResumeBtn.textContent = t('continueChat');
   }
   updateMirrorInputState();
   updateMirrorLiveIndicator();
@@ -3898,6 +3932,7 @@ function handleMirrorSync(data) {
   rememberSyncHint(data, entries);
   applyBranchPoints(data.branches);
   syncExtensionCards(data.cards);
+  scheduleStepFolding();
 
   updateCostDisplay();
   updateTokenUsage();
@@ -4022,7 +4057,7 @@ function updateMirrorInputState() {
     inputArea?.classList.remove('mirror-readonly');
   } else {
     messageInput.disabled = true;
-    messageInput.placeholder = '点击上方“继续对话”，恢复上下文后即可输入';
+    messageInput.placeholder = t('inputHistoryPlaceholder');
     inputArea?.classList.add('mirror-readonly');
   }
 }
@@ -4044,7 +4079,7 @@ historyResumeBtn?.addEventListener('click', async () => {
 
   historyResumeBtn.disabled = true;
   historyResumeBtn.setAttribute('aria-busy', 'true');
-  historyResumeBtn.textContent = '正在恢复…';
+  historyResumeBtn.textContent = t('restoring');
 
   if (IN_HUB) {
     try {
@@ -4053,22 +4088,22 @@ historyResumeBtn?.addEventListener('click', async () => {
       showToast(`${t('hubStartFailed')}: ${error.message}`, 'error', 5000);
       historyResumeBtn.disabled = false;
       historyResumeBtn.removeAttribute('aria-busy');
-      historyResumeBtn.textContent = '继续对话';
+      historyResumeBtn.textContent = t('continueChat');
     }
     return;
   }
 
   const result = await rpcCommand(
     { type: 'resume_session', sessionFile },
-    '正在恢复完整上下文…'
+    t('restoringContext')
   );
   if (result?.success) {
-    historyResumeBtn.textContent = '正在切换…';
-    showToast('历史对话已恢复，正在重新连接', 'success', 3200);
+    historyResumeBtn.textContent = t('switching');
+    showToast(t('historyRestored'), 'success', 3200);
   } else {
     historyResumeBtn.disabled = false;
     historyResumeBtn.removeAttribute('aria-busy');
-    historyResumeBtn.textContent = '继续对话';
+    historyResumeBtn.textContent = t('continueChat');
   }
 });
 
@@ -4095,6 +4130,53 @@ function mountHistoryPage(page, beforeNode, insert) {
   insert(page, beforeNode);
   settleHistoryPage(page);
   scheduleBranchMarkers();
+  scheduleStepFolding();
+}
+
+// ── Folding the working steps of finished turns ─────────────────────────
+// See tool-steps.js. Runs after history is drawn and when a turn ends; the
+// module is fetched once a conversation has steps to fold.
+const FOLD_STEPS_KEY = 'tau-fold-steps';
+let foldSteps = (() => { try { return localStorage.getItem(FOLD_STEPS_KEY) !== '0'; } catch { return true; } })();
+let stepFoldingQueued = false;
+const pendingStepCosts = new Map();   // toolCallId → cost of the model call that asked for it
+
+function scheduleStepFolding({ live = false } = {}) {
+  if (!foldSteps || stepFoldingQueued) return;
+  stepFoldingQueued = true;
+  setTimeout(async () => {
+    stepFoldingQueued = false;
+    if (!foldSteps || messagesContainer.querySelectorAll('.tool-card').length < 2) return;
+    const { groupToolSteps } = await import('./tool-steps.js');
+    const working = state.isStreaming;
+    // History pages are folded shut; what happened in front of the reader
+    // stays open, with the summary line added above it.
+    for (const page of messagesContainer.querySelectorAll('.history-page')) groupToolSteps(page, { open: false });
+    groupToolSteps(messagesContainer, { open: live, working });
+  }, live ? 350 : 120);
+}
+
+async function setFoldSteps(enabled) {
+  foldSteps = enabled;
+  try { localStorage.setItem(FOLD_STEPS_KEY, enabled ? '1' : '0'); } catch { /* private mode */ }
+  if (enabled) scheduleStepFolding();
+  else if (messagesContainer.querySelector('.tool-steps')) (await import('./tool-steps.js')).ungroupToolSteps(messagesContainer);
+}
+
+// A model call that asked for tools: remember its cost for the first of them.
+function noteStepCost(message) {
+  const cost = message?.usage?.cost?.total;
+  if (!(cost > 0) || !Array.isArray(message.content)) return;
+  const first = message.content.find((block) => block?.type === 'toolCall' && block.id);
+  if (!first) return;
+  const card = toolCardRenderer.toolCards.get(first.id);
+  if (card) card.dataset.stepCost = String(cost);
+  else pendingStepCosts.set(first.id, cost);
+}
+function applyStepCost(toolCallId) {
+  if (!pendingStepCosts.has(toolCallId)) return;
+  const card = toolCardRenderer.toolCards.get(toolCallId);
+  if (card) { card.dataset.stepCost = String(pendingStepCosts.get(toolCallId)); pendingStepCosts.delete(toolCallId); }
 }
 
 // ── Branches inside one session ─────────────────────────────────────────
@@ -4563,6 +4645,12 @@ function renderSessionHistory(entries, options = {}) {
       for (const tc of toolCalls) {
         toolCardCount++;
         toolCardRenderer.createHistoryCard({ toolCallId: tc.id, toolName: tc.name, args: tc.arguments || {} });
+      }
+      // What this model call cost, kept on its first tool step so a folded
+      // run of steps can show the total.
+      if (toolCalls.length > 0 && msg.usage?.cost?.total > 0) {
+        const card = toolCardRenderer.toolCards.get(toolCalls[0].id);
+        if (card) card.dataset.stepCost = String(msg.usage.cost.total);
       }
       return;
     }
@@ -5185,6 +5273,13 @@ const settingsPaneLoaders = {
       },
     });
   },
+  advanced: async (host) => {
+    const { mountAdvanced } = await import('./settings-advanced.js');
+    return mountAdvanced(host, {
+      notify: (message, kind = 'info') => showToast(message, kind, kind === 'error' ? 5200 : 2400),
+      reload: async () => !!(await rpcCommand({ type: 'reload_models' }))?.success,
+    });
+  },
   packages: async (host) => {
     const { mountPackages } = await import('./settings-packages.js');
     return mountPackages(host, {
@@ -5211,7 +5306,7 @@ function showSettingsTab(name) {
   for (const pane of document.querySelectorAll('.settings-pane')) pane.hidden = pane.id !== `settings-pane-${name}`;
   settingsPanel.classList.toggle('wide', name !== 'general');
   const subtitle = document.getElementById('settings-subtitle');
-  if (subtitle) subtitle.textContent = t({ accounts: 'settingsSubtitleAccounts', packages: 'settingsSubtitlePackages' }[name] || 'settingsSubtitle');
+  if (subtitle) subtitle.textContent = t({ accounts: 'settingsSubtitleAccounts', packages: 'settingsSubtitlePackages', advanced: 'settingsSubtitleAdvanced' }[name] || 'settingsSubtitle');
   const loader = settingsPaneLoaders[name];
   if (!loader) return;
   const host = document.getElementById(`settings-pane-${name}`);
@@ -5323,12 +5418,23 @@ tokenSaverHeaderBtn?.addEventListener('click', toggleTokenSaver);
 
 // Completion notifications toggle (per browser)
 const toggleNotify = document.getElementById('toggle-notify');
+const notifyKindsRow = document.getElementById('setting-notify-kinds');
 function syncNotifyToggle() {
   if (!toggleNotify) return;
   const on = notificationsEnabled();
   toggleNotify.classList.toggle('on', on);
   toggleNotify.setAttribute('aria-checked', on ? 'true' : 'false');
+  // Which occasions notify is only a question while notifications are on.
+  if (notifyKindsRow) {
+    notifyKindsRow.hidden = !on;
+    const kinds = notifyKinds();
+    for (const box of notifyKindsRow.querySelectorAll('input[data-notify-kind]')) box.checked = kinds[box.dataset.notifyKind] !== false;
+  }
 }
+notifyKindsRow?.addEventListener('change', (event) => {
+  const box = event.target.closest?.('input[data-notify-kind]');
+  if (box) setNotifyKind(box.dataset.notifyKind, box.checked);
+});
 syncNotifyToggle();
 toggleNotify?.addEventListener('click', async () => {
   if (notificationsEnabled()) {
@@ -5361,13 +5467,13 @@ toggleAutoCompact.addEventListener('click', async () => {
 
 // Thinking level cycle (settings panel button)
 btnThinkingLevel.addEventListener('click', async () => {
-  const data = await rpcCommand({ type: 'cycle_thinking_level' }, '正在调整思考强度…');
+  const data = await rpcCommand({ type: 'cycle_thinking_level' }, t('adjustingThink'));
   if (data?.success && data.data?.level) {
     currentThinkingLevel = data.data.level;
     const level = THINKING_LEVELS().find(item => item.id === currentThinkingLevel) || THINKING_LEVELS()[0];
     btnThinkingLevel.textContent = level.label;
     updateThinkingBtn();
-    showToast(`思考强度：${level.label}`, 'success', 2000);
+    showToast(t('thinkingSet', { level: level.label }), 'success', 2000);
   }
 });
 
@@ -5375,6 +5481,13 @@ btnThinkingLevel.addEventListener('click', async () => {
 const showThinking = localStorage.getItem('tau-show-thinking') !== 'false';
 toggleShowThinking.className = `settings-toggle${showThinking ? ' on' : ''}`;
 if (!showThinking) document.body.classList.add('hide-thinking');
+
+const toggleFoldSteps = document.getElementById('toggle-fold-steps');
+if (toggleFoldSteps) {
+  const sync = () => { toggleFoldSteps.classList.toggle('on', foldSteps); toggleFoldSteps.setAttribute('aria-checked', String(foldSteps)); };
+  sync();
+  toggleFoldSteps.addEventListener('click', () => { void setFoldSteps(!foldSteps).then(sync); sync(); });
+}
 
 toggleShowThinking.addEventListener('click', () => {
   const isOn = toggleShowThinking.classList.contains('on');
@@ -5875,7 +5988,7 @@ if ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window) {
 
   recognition.addEventListener('error', (e) => {
     console.error('[Voice] Error:', e.error);
-    showToast('没有听清，请检查麦克风权限后重试', 'warning', 3200);
+    showToast(t('voiceMiss'), 'warning', 3200);
     stopRecording();
   });
 
@@ -5892,7 +6005,7 @@ if ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window) {
     interimTranscript = '';
     isRecording = true;
     micBtn.classList.add('recording');
-    micBtn.title = '停止语音输入';
+    micBtn.title = t('stopVoice');
     recognition.start();
     messageInput.focus();
   }
@@ -5900,7 +6013,7 @@ if ('webkitSpeechRecognition' in window || 'SpeechRecognition' in window) {
   function stopRecording() {
     isRecording = false;
     micBtn.classList.remove('recording');
-    micBtn.title = '语音输入';
+    micBtn.title = t('voiceInput');
     try { recognition.stop(); } catch {}
     // Commit final transcript
     messageInput.value = finalTranscript;
@@ -6001,7 +6114,7 @@ function addLauncherNav() {
 
   const launcherLink = document.createElement('span');
   launcherLink.className = 'mode-link mode-link-launcher';
-  launcherLink.title = '项目';
+  launcherLink.title = t('project');
   launcherLink.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>';
   launcherLink.addEventListener('click', () => {
     showLauncher();
