@@ -1,6 +1,6 @@
 {
   "name": "tau-mirror",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Browser UI for the Pi coding agent: live mirror of a terminal session, or a hub for persistent parallel sessions",
   "keywords": [
     "pi",

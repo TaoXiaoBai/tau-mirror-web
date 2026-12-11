@@ -100,7 +100,8 @@ Sessions that were opened but never given a prompt are stopped after ten minutes
 - Streaming assistant responses
 - Markdown and mathematical formulas
 - Copy buttons and image paste / drop
-- Thinking blocks and tool cards
+- Reasoning shown where it happened: live with a timer, folded once the answer starts, formatted when opened; also for models that send it inline as `<think>` tags or withhold its text
+- Tool cards
 - Errors displayed directly in the conversation
 - Queued follow-up messages while Pi is working
 - Output-safe prompts and panels that dynamically leave room for the latest response
@@ -267,7 +268,7 @@ Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), same machi
 
 | | 1.1.0 | 2.x |
 |---|---:|---:|
-| First page load, bytes on the wire | 522.9 KB | 134.7 KB |
+| First page load, bytes on the wire | 522.9 KB | 141.9 KB |
 | Session list, repeat request | 205 ms | 10 ms |
 | Session list, first request after a restart | 1898 ms | 32 ms |
 | Search, rare term | 553 ms | ~210 ms |
@@ -276,7 +277,22 @@ Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), same machi
 | State snapshot with one 300 KB image in view | 596.2 KB | 196.3 KB |
 | Streaming a 1,047-character answer | 186 frames, 196.7 KB | 16 frames, 3.1 KB |
 
-The first-load figure is from 2.1.0; the other rows were measured on 2.0.0 and that code has not changed since. The very first session list after upgrading still parses every file once (about 1.5 s here) and then persists what it learned. Search now orders results newest-first, which costs a little when a common term fills the result cap immediately. The streaming row was measured against the bundled mock provider, which emits tokens faster than a real model; with a real model fewer deltas are merged per frame, while the saving from no longer resending the whole message with every token stays.
+The first-load figure is from 2.2.0; the other rows were measured on 2.0.0 and that code has not changed since. The very first session list after upgrading still parses every file once (about 1.5 s here) and then persists what it learned. Search now orders results newest-first, which costs a little when a common term fills the result cap immediately. The streaming row was measured against the bundled mock provider, which emits tokens faster than a real model; with a real model fewer deltas are merged per frame, while the saving from no longer resending the whole message with every token stays.
+
+Drawing a long answer while it streams, 2.1.0 against 2.2.0. Headless Chrome with the CPU slowed four times, the bundled mock provider sending about 5,000 characters a second, the view kept at the end of the conversation in both:
+
+| | 2.1.0 | 2.2.0 |
+|---|---:|---:|
+| 64 KB of prose and lists: frames drawn | 222 | 602 |
+| …95th-percentile frame | 200 ms | 67 ms |
+| …longest pause | 386 ms | 89 ms |
+| 84 KB code block: time spent in layout | 2.8 s | 1.0 s |
+| 62 KB of mixed content (code, tables, formulas): frames drawn | 174 | 374 |
+| …95th-percentile frame | 317 ms | 100 ms |
+| …longest pause | 490 ms | 161 ms |
+| 45 KB of reasoning, then an answer: time spent in layout | 3.2 s | 0.75 s |
+
+These are single runs and move by 10–20% from one run to the next. Finished blocks are rendered once and never again, text that is still growing is laid out in chunks, and blocks that have scrolled away are skipped until they come back into view. What is left grows with the number of blocks in the answer, so a very long answer on a slow device still drops frames, and when a very large code block closes it is highlighted and laid out in one go (about half a second here for 1,500 lines at the slowed speed, the same as in 2.1.0). Without the slowdown, at about 20 KB per answer, neither version drops frames; the new one spends 28–56% less time in script and layout across the three cases.
 
 Reproduce:
 
