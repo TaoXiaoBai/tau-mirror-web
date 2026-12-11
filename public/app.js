@@ -6,6 +6,7 @@ import { withBase, BASE, IN_HUB, wsUrl as buildWsUrl } from './base.js';
 import { watchCodeBlocks } from './highlight.js';
 import { attachComposerAutocomplete } from './autocomplete.js';
 import { createGitPanel } from './git-panel.js';
+import { createInlineThinkFilter } from './thinking.js';
 import { announce, notificationsEnabled, notificationsSupported, setNotificationsEnabled } from './notifications.js';
 import { WebSocketClient } from './websocket-client.js';
 import { StateManager } from './state.js';
@@ -604,6 +605,11 @@ function updateScrollBottomButton(atBottom = null) {
   }
 }
 
+// At the very end of the conversation, whatever the last scroll event was.
+function pinnedToBottom() {
+  return messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight < 2;
+}
+
 function suspendMessageAutoScroll() {
   userScrollLock = true;
   previousMessagesScrollTop = messagesContainer.scrollTop;
@@ -672,14 +678,23 @@ async function loadOlderHistoryPage() {
 messagesContainer.addEventListener('scroll', () => {
   const currentTop = messagesContainer.scrollTop;
   const movingUpNow = currentTop + 8 < previousMessagesScrollTop;
-  if (movingUpNow && !historyPrependInProgress) suspendMessageAutoScroll();
+  if (movingUpNow && !historyPrependInProgress) {
+    if (pinnedToBottom()) {
+      // The content got shorter (a reasoning block folding away, a streaming
+      // cursor going) and the browser pulled the position up with it. The
+      // reader did not scroll: they are still at the end.
+      previousMessagesScrollTop = currentTop;
+    } else {
+      suspendMessageAutoScroll();
+    }
+  }
   if (scrollBtnPending) return;
   scrollBtnPending = true;
   requestAnimationFrame(() => {
     scrollBtnPending = false;
     const threshold = 150;
     const currentTop = messagesContainer.scrollTop;
-    const movingUp = currentTop + 8 < previousMessagesScrollTop;
+    const movingUp = currentTop + 8 < previousMessagesScrollTop && !pinnedToBottom();
     const movingDown = currentTop > previousMessagesScrollTop + 2;
     if (movingUp && !historyPrependInProgress) suspendMessageAutoScroll();
     previousMessagesScrollTop = currentTop;
@@ -700,6 +715,10 @@ messagesContainer.addEventListener('scroll', () => {
     } else if (atBottom) {
       messageRenderer.isNearBottom = true;
       isScrolledUp = false;
+    } else if (messageRenderer.isNearBottom && !movingUp && state.isStreaming) {
+      // Output arrived faster than one follow step covers (a large block in
+      // a single frame). That is not the reader leaving the end: catch up.
+      messageRenderer.scrollToBottom();
     } else {
       messageRenderer.isNearBottom = false;
       isScrolledUp = true;
@@ -1159,10 +1178,20 @@ function handleAgentEnd(event) {
 }
 
 let currentStreamingThinking = '';
-let pendingThinkingDelta = '';
-let pendingTextDelta = '';
+// Output waiting for the next animation frame, in arrival order, so reasoning
+// that comes after some answer text is shown after it. Adjacent pieces of the
+// same kind are merged.
+let pendingSegments = [];
 let streamingFrame = null;
-let answerStreamStarted = false;
+// Separates reasoning that a server sends inline as <think>…</think>.
+let inlineThink = null;
+let inlineThinkClosed = false;
+
+function queueSegment(kind, text = '') {
+  const last = pendingSegments[pendingSegments.length - 1];
+  if (text && last && last.kind === kind) last.text += text;
+  else pendingSegments.push({ kind, text });
+}
 const pendingToolUpdates = new Map();
 let toolUpdateFrame = null;
 
@@ -1171,24 +1200,23 @@ function flushStreamingDeltas() {
     cancelAnimationFrame(streamingFrame);
     streamingFrame = null;
   }
-  if (!currentStreamingElement) {
-    pendingThinkingDelta = '';
-    pendingTextDelta = '';
-    return;
-  }
+  const segments = pendingSegments;
+  pendingSegments = [];
+  if (!currentStreamingElement || segments.length === 0) return;
 
-  if (pendingThinkingDelta || pendingTextDelta) closeTransientOverlaysForOutput();
-  if (pendingThinkingDelta) {
-    messageRenderer.appendStreamingThinking(currentStreamingElement, pendingThinkingDelta);
-    pendingThinkingDelta = '';
-  }
-  if (pendingTextDelta) {
-    if (!answerStreamStarted) {
-      answerStreamStarted = true;
+  closeTransientOverlaysForOutput();
+  for (const segment of segments) {
+    if (segment.kind === 'thinking') {
+      messageRenderer.appendStreamingThinking(currentStreamingElement, segment.text);
+    } else if (segment.kind === 'thinking_start') {
+      messageRenderer.startStreamingThinking(currentStreamingElement);
+    } else if (segment.kind === 'thinking_end') {
       messageRenderer.finishStreamingThinking(currentStreamingElement);
+    } else {
+      // Answer text closes any reasoning block that is still running.
+      messageRenderer.finishStreamingThinking(currentStreamingElement);
+      messageRenderer.appendStreamingMessage(currentStreamingElement, segment.text);
     }
-    messageRenderer.appendStreamingMessage(currentStreamingElement, pendingTextDelta);
-    pendingTextDelta = '';
   }
   // One scroll calculation per animation frame instead of one per token.
   messageRenderer.scrollToBottom();
@@ -1202,9 +1230,9 @@ function scheduleStreamingFlush() {
 function resetStreamingDeltas() {
   if (streamingFrame !== null) cancelAnimationFrame(streamingFrame);
   streamingFrame = null;
-  pendingThinkingDelta = '';
-  pendingTextDelta = '';
-  answerStreamStarted = false;
+  pendingSegments = [];
+  inlineThink = null;
+  inlineThinkClosed = false;
 }
 
 function ensureStreamingMessage() {
@@ -1268,7 +1296,7 @@ function handleMessageUpdate(event) {
   const { assistantMessageEvent } = event;
   if (!assistantMessageEvent) return;
 
-  if (assistantMessageEvent.type === 'thinking_delta' || assistantMessageEvent.type === 'text_delta') {
+  if (['thinking_start', 'thinking_delta', 'text_delta'].includes(assistantMessageEvent.type)) {
     // Reconnects can occur after message_start. Never discard later deltas just
     // because this tab did not observe the beginning of the response.
     ensureStreamingMessage();
@@ -1283,24 +1311,57 @@ function handleMessageUpdate(event) {
     return;
   }
 
-  if (assistantMessageEvent.type === 'thinking_delta') {
-    const delta = assistantMessageEvent.delta || '';
-    currentStreamingThinking += delta;
-    pendingThinkingDelta += delta;
+  if (assistantMessageEvent.type === 'thinking_start') {
+    // Shown even when no readable reasoning follows (withheld or encrypted).
+    queueSegment('thinking_start');
     setWorkPhase('thinking');
     scheduleStreamingFlush();
+  } else if (assistantMessageEvent.type === 'thinking_delta') {
+    const delta = assistantMessageEvent.delta || '';
+    currentStreamingThinking += delta;
+    queueSegment('thinking', delta);
+    setWorkPhase('thinking');
+    scheduleStreamingFlush();
+  } else if (assistantMessageEvent.type === 'thinking_end') {
+    // The timer stops when the reasoning stops, not when the answer starts.
+    if (currentStreamingElement) {
+      queueSegment('thinking_end');
+      scheduleStreamingFlush();
+    }
   } else if (assistantMessageEvent.type === 'text_delta') {
     const delta = assistantMessageEvent.delta || '';
     currentStreamingText += delta;
-    pendingTextDelta += delta;
-    setWorkPhase('writing');
+    inlineThink ||= createInlineThinkFilter();
+    queueInlineThinkOutput(inlineThink.push(delta));
     scheduleStreamingFlush();
   }
+}
+
+function queueInlineThinkOutput(output) {
+  if (output.thinking) {
+    currentStreamingThinking += output.thinking;
+    queueSegment('thinking', output.thinking);
+    setWorkPhase('thinking');
+  }
+  if (inlineThink?.finishedThinking && !inlineThinkClosed) {
+    inlineThinkClosed = true;
+    queueSegment('thinking_end');
+  }
+  if (output.text) {
+    queueSegment('text', output.text);
+    setWorkPhase('writing');
+  }
+}
+
+// Text the inline-reasoning filter was still holding when the message ended.
+function settleInlineThink() {
+  if (inlineThink) queueInlineThinkOutput(inlineThink.flush());
 }
 
 function handleMessageEnd(message) {
   if (message?.role === 'assistant' && message.stopReason === 'error' && message.errorMessage) {
     if (!discardEmptyStreamingBubble() && currentStreamingElement) {
+      settleInlineThink();
       flushStreamingDeltas();
       messageRenderer.finalizeStreamingMessage(currentStreamingElement, message.usage || null, currentStreamingThinking);
       currentStreamingElement = null;
@@ -1313,6 +1374,7 @@ function handleMessageEnd(message) {
 
   const usage = message?.usage || null;
   if (currentStreamingElement) {
+    settleInlineThink();
     flushStreamingDeltas();
     const finalText = getMessageText(message);
     if (finalText && finalText !== currentStreamingText) {

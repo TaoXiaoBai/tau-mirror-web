@@ -2264,7 +2264,6 @@ body.resizing-conversation #dialog-container .dialog {
   }
 }
 
-.streaming-text > .stream-stable,
 .streaming-text > .stream-live {
   display: contents;
 }
@@ -2275,7 +2274,6 @@ body.resizing-conversation #dialog-container .dialog {
    rather than widening the conversation track. */
 .message-content :not(pre) > code,
 .streaming-text :not(pre) > code,
-.stream-stable :not(pre) > code,
 .stream-live :not(pre) > code {
   display: inline-block;
   max-width: 100%;
@@ -2291,7 +2289,6 @@ body.resizing-conversation #dialog-container .dialog {
 .message-content > *,
 .streaming-text,
 .streaming-text > *,
-.stream-stable,
 .stream-live {
   min-width: 0;
   max-width: 100%;
@@ -2300,7 +2297,6 @@ body.resizing-conversation #dialog-container .dialog {
 /* Code is a full-width panel in the message flow; only its contents scroll. */
 .message-content .code-block-wrapper,
 .streaming-text .code-block-wrapper,
-.stream-stable .code-block-wrapper,
 .stream-live .code-block-wrapper {
   display: block;
   box-sizing: border-box;
@@ -2313,7 +2309,6 @@ body.resizing-conversation #dialog-container .dialog {
 
 .message-content .code-block-wrapper pre,
 .streaming-text .code-block-wrapper pre,
-.stream-stable .code-block-wrapper pre,
 .stream-live .code-block-wrapper pre {
   box-sizing: border-box;
   width: 100%;
@@ -2325,7 +2320,6 @@ body.resizing-conversation #dialog-container .dialog {
 
 .message-content .code-block-wrapper pre code,
 .streaming-text .code-block-wrapper pre code,
-.stream-stable .code-block-wrapper pre code,
 .stream-live .code-block-wrapper pre code {
   display: block;
   width: max-content;
