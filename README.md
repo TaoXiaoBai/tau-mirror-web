@@ -12,7 +12,10 @@ Run Pi in the terminal, open Tau in a browser, and continue the same conversatio
 
 ## In one sentence
 
-Tau Mirror Web is a lightweight HTTP + WebSocket extension that mirrors a running Pi session in the browser. It does not replace Pi and it does not create a separate agent process: the terminal and browser use the same Pi session, model, tools, and events.
+Tau Mirror Web is a browser UI for Pi with two ways to run:
+
+- **Mirror** (the Pi extension): mirrors the Pi session running in your terminal. The terminal and browser use the same session, model, tools, and events.
+- **Hub** (`tau serve`): a small always-on server that runs several Pi sessions side by side, keeps them alive without a terminal or a browser, and serves them all on one port.
 
 ## Why use it?
 
@@ -22,6 +25,7 @@ Tau Mirror Web is a lightweight HTTP + WebSocket extension that mirrors a runnin
 - Inspect tool calls, thinking blocks, context usage, and errors instead of guessing what happened.
 - Configure OpenAI-compatible providers without editing model configuration by hand.
 - Continue historical sessions while keeping the complete history available.
+- Run several sessions in parallel and leave them working after you close the tab (hub).
 
 ## Quick start
 
@@ -57,6 +61,38 @@ You can also configure the extension path in `~/.pi/agent/settings.json`.
 
 Run `/qr` in Pi and scan the displayed QR code. The phone must be able to reach the computer running Pi. If you expose Tau beyond localhost, read the security notes below first.
 
+## Hub: persistent, parallel sessions
+
+The mirror lives inside one Pi terminal: one session, gone when the terminal closes. The hub removes both limits.
+
+```bash
+# from a checkout
+node bin/tau.mjs serve
+
+# or without cloning
+npx github:TaoXiaoBai/tau-mirror-web serve
+```
+
+Inside Pi, `/tau-hub` prints the exact command for your installation. Then open `http://localhost:3000`:
+
+- **Running** lists every live session with its state (working / idle), folder, and whether a dialog is waiting for you.
+- **New session** starts Pi in any folder; **History** resumes a saved session. Each one is its own headless `pi --mode rpc` process, so they run at the same time.
+- Sessions keep running when the browser disconnects. Close the tab, come back later, or open the same session from your phone.
+- Pi terminals that already run the Tau extension show up in the same list.
+- Dialogs raised by extensions in a headless session (`confirm`, `select`, `input`) are answered in the browser.
+
+| Option | Default | Description |
+|---|---:|---|
+| `--port` / `TAU_HUB_PORT` | `3000` | Port for the hub |
+| `--host` / `TAU_HUB_HOST` | `127.0.0.1` | Bind address |
+| `--token` / `TAU_HUB_TOKEN` | none on loopback | Access token. Required off loopback; generated and printed if you do not set one |
+| `--pi-bin` / `TAU_PI_BIN` | `pi` | Pi executable, or the path to its `.js` entry |
+| `--pi-arg` | — | Extra argument for every Pi process (repeatable) |
+| `--idle-minutes` | `0` | Stop sessions idle with no browser attached for this long; `0` keeps them |
+| `--qr` | off | Print a QR code for the access link |
+
+Sessions that were opened but never given a prompt are stopped after ten minutes without a viewer.
+
 ## What is included
 
 ### Conversation UI
@@ -71,6 +107,9 @@ Run `/qr` in Pi and scan the displayed QR code. The phone must be able to reach 
 - Fluid layouts for phones, portrait/landscape tablets, laptops, and ultrawide desktops
 - Jump-to-latest control with stable history scrolling
 - Lazy loading for older history and expensive content
+- Syntax highlighting for code blocks, loaded per language on demand
+- `/` completes the session's slash commands (extension commands, skills, prompt templates) and runs them; `@` completes workspace file paths
+- Optional system notification when Pi finishes or needs an answer while the tab is in the background (**Settings → Conversation**)
 
 ### Models and providers
 
@@ -104,7 +143,12 @@ It is intentionally conservative: enabling it turns thinking off and remembers t
 - Restore a previous session when you want to continue it.
 - Rename historical sessions persistently.
 - Delete only stopped historical `.jsonl` sessions from the allowed Pi sessions directory.
-- Keep the full history available through paging instead of silently truncating it.
+- Keep the full history available through paging instead of silently truncating it. Very long blocks in the live view are shortened with a **Load full content** button; images load on demand.
+- **Fork** from any earlier message (quick actions menu): Pi branches into a new session that keeps everything before that message and puts the message back in the composer.
+
+### Git changes
+
+The branch icon in the header opens a read-only view of the working tree: changed files with their status, and a per-file diff against the last commit. The badge shows how many files changed and refreshes when a run finishes.
 
 ### Appearance and language
 
@@ -168,6 +212,8 @@ If you bind to `0.0.0.0` or access Tau from another device:
 - Do not forward the port to the public internet without an additional secure proxy and authentication layer.
 - Treat the browser URL and QR code as access to your Pi session.
 
+The hub has its own login. On loopback it needs none. On any other address it requires a token (`--token`, or one is generated and printed); the link it prints signs you in and sets an `HttpOnly` cookie. Hub-managed Pi processes listen on loopback only and reject requests that do not carry a per-session secret known only to the hub, so the hub's login cannot be bypassed by connecting to a session's port directly. The hub can start Pi in any folder you can read, so give its link only to people you would give a shell.
+
 Session file operations are restricted to `.jsonl` files inside Pi's sessions directory. Running sessions cannot be deleted. File browsing, previews, and native open actions are jailed to the active workspace. HTTP and WebSocket requests are origin-checked and size-limited.
 
 The optional `extensions/imessage-bridge.ts` requires `BB_PASSWORD` and `BB_PHONE` environment variables; it contains no default credentials or personal recipient.
@@ -179,6 +225,14 @@ Pi TUI  <──>  Pi process + Tau extension (HTTP / WebSocket)  <──>  Brows
 ```
 
 The extension subscribes to Pi events and broadcasts state and streaming updates to connected browser tabs. Browser actions are sent back through the extension and Pi's normal APIs, so the terminal and web UI remain two views of one session.
+
+```text
+Browser  <──>  Tau hub  ──┬──>  pi --mode rpc + Tau extension   (session A)
+                          ├──>  pi --mode rpc + Tau extension   (session B)
+                          └──>  Pi TUI + Tau extension          (your terminal)
+```
+
+The hub starts headless Pi processes, proxies `/w/<port>/…` to each one's Tau extension, and stays up when browsers and terminals go away. The UI is the same in both modes.
 
 ## Troubleshooting
 
@@ -203,14 +257,47 @@ Open the model picker and use **Refresh models**. Check the provider base URL, A
 
 Tau loads the newest messages first and fetches older history on demand. This keeps the first usable paint fast while preserving complete history. Very large images or tool results may take longer when opened.
 
+## Performance
+
+Measured with `scripts/bench.mjs` on 300 synthetic sessions (129 MB), version 1.1.0 → 2.0.0, same machine:
+
+| | 1.1.0 | 2.0.0 |
+|---|---:|---:|
+| First page load, bytes on the wire | 522.9 KB | 127.2 KB |
+| Session list, repeat request | 205 ms | 10 ms |
+| Session list, first request after a restart | 1898 ms | 32 ms |
+| Search, rare term | 553 ms | ~210 ms |
+| Search, no match | 474 ms | ~125 ms |
+| Search, common term (result cap reached early) | 8 ms | ~27 ms |
+| State snapshot with one 300 KB image in view | 596.2 KB | 196.3 KB |
+| Streaming a 1,047-character answer | 186 frames, 196.7 KB | 16 frames, 3.1 KB |
+
+The very first session list after upgrading still parses every file once (about 1.5 s here) and then persists what it learned. Search now orders results newest-first, which costs a little when a common term fills the result cap immediately. The streaming row was measured against the bundled mock provider, which emits tokens faster than a real model; with a real model fewer deltas are merged per frame, while the saving from no longer resending the whole message with every token stays.
+
+Reproduce:
+
+```bash
+node scripts/bench.mjs gen --dir <sessions dir> --root <folder for fake projects>
+node scripts/bench.mjs run --url http://127.0.0.1:3001
+```
+
 ## Development
 
 The main project directories are:
 
 ```text
 extensions/   Pi extension and HTTP/WebSocket server
+hub/          Standalone hub (bin/tau.mjs serve)
+lib/          Code shared by the extension and the hub
 public/       Browser UI
 plan-mode/    Plan Mode integration
+scripts/      Benchmark, mock provider, test runner
+tests/        Unit and hub tests (node:test)
+```
+
+```bash
+npm test                      # unit + hub tests
+npm run mock-provider         # OpenAI-compatible mock for end-to-end checks without an API key
 ```
 
 For a local UI checkout:

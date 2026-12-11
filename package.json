@@ -1,7 +1,7 @@
 {
   "name": "tau-mirror",
-  "version": "1.1.0-local",
-  "description": "Browser UI for the Pi coding agent, with provider settings and locale-aware language",
+  "version": "2.0.0",
+  "description": "Browser UI for the Pi coding agent: live mirror of a terminal session, or a hub for persistent parallel sessions",
   "keywords": [
     "pi",
     "pi-package",
@@ -24,5 +24,17 @@
   "dependencies": {
     "ws": "^8.21.3",
     "qrcode": "^1.5.4"
+  },
+  "scripts": {
+    "test": "node scripts/run-tests.mjs",
+    "bench": "node scripts/bench.mjs",
+    "mock-provider": "node scripts/mock-provider.mjs",
+    "hub": "node bin/tau.mjs serve"
+  },
+  "bin": {
+    "tau": "bin/tau.mjs"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

@@ -3,6 +3,7 @@
  */
 
 import { t } from './i18n.js';
+import { withBase } from './base.js';
 
 export class SessionSidebar {
   constructor(container, onSessionSelect, options = {}) {
@@ -422,7 +423,7 @@ export class SessionSidebar {
         body: JSON.stringify({ type: 'export_html' }),
       })).json();
       if (data?.success && data.data?.path) {
-        window.open(`/api/sessions/${encodeURIComponent(data.data.path)}`);
+        window.open(withBase(`/api/sessions/${encodeURIComponent(data.data.path)}`));
       }
     } catch { /* silent */ }
   }
@@ -521,7 +522,7 @@ export class SessionSidebar {
       const header = document.createElement('div');
       header.className = `project-header${isCollapsed ? ' collapsed' : ''}`;
 
-      const pathParts = project.path.split('/').filter(Boolean);
+      const pathParts = project.path.split(/[\\/]/).filter(Boolean);
       const shortPath = pathParts.length > 0 ? pathParts[pathParts.length - 1] : project.path;
 
       header.innerHTML = `

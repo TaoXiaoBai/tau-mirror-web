@@ -45,6 +45,25 @@
   </script>
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="upgrade.css">
+  <link rel="stylesheet" href="tau2.css">
+  <!-- Fetch the module graph in parallel instead of discovering it level by level. -->
+  <link rel="modulepreload" href="app.js">
+  <link rel="modulepreload" href="base.js">
+  <link rel="modulepreload" href="websocket-client.js">
+  <link rel="modulepreload" href="state.js">
+  <link rel="modulepreload" href="message-renderer.js">
+  <link rel="modulepreload" href="markdown.js">
+  <link rel="modulepreload" href="tool-card.js">
+  <link rel="modulepreload" href="dialogs.js">
+  <link rel="modulepreload" href="session-sidebar.js">
+  <link rel="modulepreload" href="themes.js">
+  <link rel="modulepreload" href="file-browser.js">
+  <link rel="modulepreload" href="launcher.js">
+  <link rel="modulepreload" href="i18n.js">
+  <link rel="modulepreload" href="highlight.js">
+  <link rel="modulepreload" href="autocomplete.js">
+  <link rel="modulepreload" href="notifications.js">
+  <link rel="modulepreload" href="git-panel.js">
 </head>
 <body>
   <div class="app-layout">
@@ -56,6 +75,7 @@
         </div>
         <input type="text" id="session-search-input" class="sidebar-search-input" placeholder="Search sessions or content" autocomplete="off" aria-label="Search sessions" data-i18n-placeholder="searchSessions" data-i18n-aria="searchSessionsAria" />
         <div class="sidebar-actions">
+          <a class="icon-btn" id="hub-home-btn" href="/" hidden title="All sessions" aria-label="All sessions" data-i18n-title="hubAllSessions" data-i18n-aria="hubAllSessions"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></a>
           <button class="icon-btn" id="new-session-btn" title="New session" aria-label="New session" data-i18n-title="newSession" data-i18n-aria="newSession"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
           <button class="icon-btn" id="refresh-sessions-btn" title="Refresh sessions" aria-label="Refresh sessions" data-i18n-title="refreshSessions" data-i18n-aria="refreshSessions"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg></button>
         </div>
@@ -129,6 +149,10 @@
             </div>
           </div>
           <div class="header-actions">
+            <button class="icon-btn git-btn" id="git-btn" hidden title="Show git changes" aria-label="Show git changes" aria-haspopup="dialog">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7"/><path d="M18 11.5c0 3-3.5 3.5-12 4"/></svg>
+              <span class="git-badge" id="git-badge" hidden aria-hidden="true"></span>
+            </button>
             <button class="icon-btn" id="file-sidebar-toggle" title="Project files" aria-label="Open files" data-i18n-title="projectFiles" data-i18n-aria="openFiles">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
             </button>
@@ -277,6 +301,10 @@
           <div class="settings-row" id="setting-auto-compact">
             <span class="settings-label" data-i18n="autoCompact">Auto-compact when context is almost full</span>
             <button class="settings-toggle" id="toggle-auto-compact"></button>
+          </div>
+          <div class="settings-row" id="setting-notify">
+            <span class="settings-label" data-i18n="notifyDone">Notify me when Pi finishes</span>
+            <button class="settings-toggle" id="toggle-notify" role="switch" aria-checked="false" data-i18n-aria="notifyDone" aria-label="Notify me when Pi finishes"></button>
           </div>
           <div class="settings-row">
             <span class="settings-label" data-i18n="tokenSaver">Save tokens</span>

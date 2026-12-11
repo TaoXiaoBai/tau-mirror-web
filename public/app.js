@@ -2,6 +2,11 @@
  * Main App - Ties everything together
  */
 
+import { withBase, BASE, IN_HUB, wsUrl as buildWsUrl } from './base.js';
+import { watchCodeBlocks } from './highlight.js';
+import { attachComposerAutocomplete } from './autocomplete.js';
+import { createGitPanel } from './git-panel.js';
+import { announce, notificationsEnabled, notificationsSupported, setNotificationsEnabled } from './notifications.js';
 import { WebSocketClient } from './websocket-client.js';
 import { StateManager } from './state.js';
 import { MessageRenderer } from './message-renderer.js';
@@ -22,12 +27,13 @@ import { t, applyDomTranslations, getLocalePreference, setLocalePreference, onLo
 
 
 // Initialize components
-const wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws';
+const wsUrl = buildWsUrl();
 const wsClient = new WebSocketClient(wsUrl);
 const state = new StateManager();
 const messageRenderer = new MessageRenderer(document.getElementById('messages'));
 const toolCardRenderer = new ToolCardRenderer(document.getElementById('messages'));
 toolCardRenderer.setScrollCallback(() => messageRenderer.scrollToBottom());
+watchCodeBlocks(document.getElementById('messages'));
 const dialogContainerEl = document.getElementById('dialog-container');
 const dialogHandler = new DialogHandler(dialogContainerEl, wsClient, {
   onLayoutChange: () => scheduleObstructionLayoutUpdate(),
@@ -396,6 +402,14 @@ function showChatError(raw, options = {}) {
   if (options.toast !== false) showToast(text, 'error', 7000);
   showNewMessageBadge();
 }
+
+// Git changes panel. The badge is refreshed when a run finishes, because
+// that is when the working tree is most likely to have changed.
+const gitPanel = createGitPanel({
+  button: document.getElementById('git-btn'),
+  badge: document.getElementById('git-badge'),
+});
+gitPanel.refresh();
 
 // File browser
 const fileSidebar = document.getElementById('file-sidebar');
@@ -1101,6 +1115,14 @@ function handleAgentStart() {
 function handleAgentEnd(event) {
   const msgs = event?.messages || [];
   const last = [...msgs].reverse().find(m => m.role === 'assistant');
+  if (last && last.stopReason !== 'aborted') {
+    const failed = last.stopReason === 'error';
+    announce({
+      title: t(failed ? 'notifyErrorTitle' : 'notifyFinishedTitle'),
+      body: failed ? String(last.errorMessage || '') : getMessageText(last).replace(/\s+/g, ' ').trim(),
+      tag: 'tau-finished',
+    });
+  }
   // message_end should arrive first, but agent_end is a final safety net after
   // reconnects or extension event loss.
   if (currentStreamingElement && last) handleMessageEnd(last);
@@ -1109,6 +1131,7 @@ function handleAgentEnd(event) {
     showChatError(last.errorMessage);
   }
   if (event?.contextUsage) applyContextUsage(event.contextUsage);
+  gitPanel.refresh();
   // Automatic compaction begins after agent_end. Keep the backend-authoritative
   // compaction phase if it has already arrived instead of flushing Web input.
   state.setStreaming(compactionState.active);
@@ -1425,6 +1448,9 @@ function requestInlineDialog(method, options = {}) {
 }
 
 function handleExtensionUIRequest(event) {
+  if (event.method !== 'notify') {
+    announce({ title: t('notifyDialogTitle'), body: String(event.title || event.message || ''), tag: 'tau-dialog' });
+  }
   switch (event.method) {
     case 'select':
       dialogHandler.showSelect(event);
@@ -1469,6 +1495,10 @@ chatForm.addEventListener('submit', (e) => {
   e.preventDefault();
   sendMessage();
 });
+
+// "/" commands and "@" file mentions. Registered before the Enter handler so
+// an open suggestion list takes the key.
+const composerAutocomplete = attachComposerAutocomplete(messageInput, { anchor: chatForm });
 
 messageInput.addEventListener('keydown', (e) => {
   // Enter sends, Shift+Enter inserts newline
@@ -1618,7 +1648,7 @@ function renderAttachmentPreviews() {
       el.title = fp.path;
       const thumb = document.createElement('img');
       thumb.style.cssText = 'width:100%;height:100%;object-fit:cover';
-      thumb.src = `/api/file/preview?path=${encodeURIComponent(fp.path)}`;
+      thumb.src = withBase(`/api/file/preview?path=${encodeURIComponent(fp.path)}`);
       thumb.onerror = () => {
         el.classList.add('file-chip');
         thumb.remove();
@@ -1804,6 +1834,7 @@ const commands = [
   { icon: '🗜️', label: '整理上下文', desc: '压缩较早内容，释放可用空间', action: () => rpcCommand({ type: 'compact' }, '正在整理上下文…') },
   { icon: '📋', label: '导出 HTML', desc: '将当前会话保存为网页文件', action: () => rpcExportHtml() },
   { icon: '📊', label: '会话统计', desc: '查看消息、工具与上下文用量', action: () => showSessionStats() },
+  { icon: '🌿', get label() { return t('forkAction'); }, get desc() { return t('forkActionDesc'); }, action: () => forkSession() },
   { icon: '⬇️', label: '展开工具记录', desc: '展开本页所有工具调用', action: () => toolCardRenderer.expandAll() },
   { icon: '⬆️', label: '收起工具记录', desc: '收起本页所有工具调用', action: () => toolCardRenderer.collapseAll() },
 ];
@@ -3020,6 +3051,8 @@ sidebarOverlay.addEventListener('click', () => {
 
 const newSessionBtn = document.getElementById('new-session-btn');
 newSessionBtn.addEventListener('click', newSession);
+const hubHomeBtn = document.getElementById('hub-home-btn');
+if (hubHomeBtn && IN_HUB) hubHomeBtn.hidden = false;
 
 refreshSessionsBtn.addEventListener('click', () => {
   if (isMobile()) {
@@ -3106,12 +3139,39 @@ async function waitForNewSession(previousSessionFile, timeoutMs = 12000) {
   return false;
 }
 
+// Behind the hub every session is its own Pi process: starting or resuming
+// one opens it next to the current session instead of replacing it.
+async function hubOpenSession(payload) {
+  const res = await fetch('/hub/workers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  let data = null;
+  try { data = await res.json(); } catch {}
+  if (!res.ok || !data?.url) throw new Error(data?.error || `HTTP ${res.status}`);
+  window.location.assign(data.url);
+}
+
+function currentHubPort() {
+  return Number(BASE.split('/').pop()) || 0;
+}
+
 async function newSession() {
   if (newSessionBtn.disabled) return;
   newSessionBtn.disabled = true;
   newSessionBtn.setAttribute('aria-busy', 'true');
   const previousSessionFile = mirrorActiveSessionFile || '';
   try {
+    if (IN_HUB) {
+      showToast(t('newSessionWorking'), 'info', 4000);
+      try {
+        await hubOpenSession({ like: currentHubPort() });
+      } catch (error) {
+        showToast(`${t('hubStartFailed')}: ${error.message}`, 'error', 5000);
+      }
+      return;
+    }
     const result = await rpcCommand({ type: 'new_session' }, t('newSessionWorking'));
     if (!result?.success) return;
 
@@ -3131,6 +3191,37 @@ async function newSession() {
   } finally {
     newSessionBtn.disabled = false;
     newSessionBtn.removeAttribute('aria-busy');
+  }
+}
+
+// Fork: branch into a new session that ends just before a chosen message,
+// and put that message back in the composer to edit and resend.
+async function forkSession() {
+  const list = await rpcCommand({ type: 'get_fork_messages' });
+  if (!list?.success) return;
+  const messages = list.data?.messages || [];
+  if (messages.length === 0) {
+    showToast(t('forkNone'), 'info', 2600);
+    return;
+  }
+  const labels = messages.map((message, index) => `${index + 1}. ${message.text}`);
+  const choice = await requestInlineDialog('select', { title: t('forkTitle'), options: labels });
+  const index = choice && !choice.cancelled ? labels.indexOf(choice.value) : -1;
+  if (index < 0) return;
+
+  const previousSessionFile = mirrorActiveSessionFile || '';
+  const result = await rpcCommand({ type: 'fork', entryId: messages[index].entryId }, t('forkWorking'));
+  if (!result?.success) return;
+  prepareForSessionSwitch({ action: 'new', previousSessionFile });
+  const switched = await waitForNewSession(previousSessionFile);
+  if (switched) {
+    messageInput.value = result.data?.text || '';
+    messageInput.dispatchEvent(new Event('input', { bubbles: true }));
+    if (!isMobile()) messageInput.focus();
+    showToast(t('forkOk'), 'success', 3200);
+  } else {
+    showToast(t('forkFail'), 'error', 5000);
+    wsClient.forceReconnect();
   }
 }
 
@@ -3206,19 +3297,18 @@ async function switchSession(sessionFile, session = null, project = null) {
     // A running session will immediately provide its mirror snapshot. Do not
     // parse the history file first and then throw that DOM away on mirror_sync.
     if (isMirrorMode && sessionFile) {
-      const currentPort = Number(new URL(wsClient.url).port || location.port || 0);
+      const currentPort = IN_HUB ? currentHubPort() : Number(new URL(wsClient.url).port || location.port || 0);
       const otherInstance = liveInstances.find((item) =>
         item.sessionFile === sessionFile && Number(item.port) !== currentPort
       );
       if (otherInstance) {
-        const protocol = document.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        wsClient.disconnect();
-        wsClient.url = `${protocol}//${location.hostname}:${otherInstance.port}/ws`;
-        wsClient.forceReconnect();
-        mirrorActiveSessionFile = sessionFile;
-        historyPreviewSessionFile = null;
-        viewingActiveSession = true;
-        updateMirrorInputState();
+        // The session runs in another Pi process. Open that process's own
+        // page: through the hub when there is one, otherwise on its port.
+        // (Re-pointing only the WebSocket left every API call on the old
+        // instance and was refused by the other instance's origin check.)
+        window.location.assign(IN_HUB
+          ? `/w/${otherInstance.port}/`
+          : `${location.protocol}//${location.hostname}:${otherInstance.port}/`);
         return;
       }
       if (sessionFile === mirrorActiveSessionFile) {
@@ -3598,6 +3688,18 @@ historyResumeBtn?.addEventListener('click', async () => {
   historyResumeBtn.setAttribute('aria-busy', 'true');
   historyResumeBtn.textContent = '正在恢复…';
 
+  if (IN_HUB) {
+    try {
+      await hubOpenSession({ sessionFile });
+    } catch (error) {
+      showToast(`${t('hubStartFailed')}: ${error.message}`, 'error', 5000);
+      historyResumeBtn.disabled = false;
+      historyResumeBtn.removeAttribute('aria-busy');
+      historyResumeBtn.textContent = '继续对话';
+    }
+    return;
+  }
+
   const result = await rpcCommand(
     { type: 'resume_session', sessionFile },
     '正在恢复完整上下文…'
@@ -3624,6 +3726,44 @@ function scheduleHistoryWork(callback, background = false) {
     return;
   }
   requestAnimationFrame(() => setTimeout(callback, background ? 8 : 0));
+}
+
+// The live snapshot shortens very long text blocks. Each shortened entry
+// carries a reference to its complete form, loaded only when asked for.
+function attachFullEntryLoader(entry, anchorEl, apply) {
+  if (!entry?.truncated || !entry.fullRef || !anchorEl) return;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'load-full-btn';
+  btn.textContent = t('loadFullContent');
+  btn.addEventListener('click', async (event) => {
+    event.stopPropagation();
+    btn.disabled = true;
+    try {
+      const res = await fetch(withBase(entry.fullRef));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (!data.entry) throw new Error('missing entry');
+      btn.remove();
+      apply(data.entry);
+    } catch {
+      btn.disabled = false;
+      showToast(t('loadFullFailed'), 'error', 3200);
+    }
+  });
+  anchorEl.appendChild(btn);
+}
+
+// Render a replacement off-screen, then swap it in where the old one sits.
+function replaceRenderedMessage(oldEl, render) {
+  if (!oldEl?.isConnected) return;
+  const holder = document.createDocumentFragment();
+  messageRenderer.setMountTarget(holder);
+  let next = null;
+  try { next = render(); } finally { messageRenderer.setMountTarget(null); }
+  if (!next) return;
+  oldEl.replaceWith(next);
+  messageRenderer.flushPendingMath(next.parentElement || undefined);
 }
 
 function renderSessionHistory(entries, options = {}) {
@@ -3668,12 +3808,17 @@ function renderSessionHistory(entries, options = {}) {
       const images = Array.isArray(msg.content)
         ? msg.content.filter((b) => b.type === 'image').map((b) => ({
             data: b.source?.data || b.data || '',
-            mimeType: b.source?.media_type || b.media_type || 'image/png',
+            url: b.ref ? withBase(b.ref) : '',
+            mimeType: b.mimeType || b.source?.media_type || b.media_type || 'image/png',
           }))
         : [];
       if (content || images.length > 0) {
         userCount++;
-        messageRenderer.renderUserMessage({ content: content || '', images: images.length > 0 ? images : undefined }, true);
+        const el = messageRenderer.renderUserMessage({ content: content || '', images: images.length > 0 ? images : undefined }, true);
+        attachFullEntryLoader(entry, el, (full) => {
+          const text = (full.message?.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+          replaceRenderedMessage(el, () => messageRenderer.renderUserMessage({ content: text, images: images.length > 0 ? images : undefined }, true));
+        });
       }
       return;
     }
@@ -3694,7 +3839,11 @@ function renderSessionHistory(entries, options = {}) {
         messageRenderer.renderError(humanizeModelError(msg.errorMessage), true);
       } else if (text || thinkingBlocks.length > 0) {
         assistantCount++;
-        messageRenderer.renderAssistantMessage({ content: contentBlocks.length > 0 ? contentBlocks : text, usage: msg.usage }, false, true);
+        const el = messageRenderer.renderAssistantMessage({ content: contentBlocks.length > 0 ? contentBlocks : text, usage: msg.usage }, false, true);
+        attachFullEntryLoader(entry, el, (full) => {
+          const blocks = (full.message?.content || []).filter((b) => b.type === 'text' || b.type === 'thinking');
+          replaceRenderedMessage(el, () => messageRenderer.renderAssistantMessage({ content: blocks, usage: full.message?.usage }, false, true));
+        });
       }
 
       for (const tc of toolCalls) {
@@ -3707,6 +3856,9 @@ function renderSessionHistory(entries, options = {}) {
     if (msg.role === 'toolResult') {
       toolResultCount++;
       toolCardRenderer.addHistoryResult(msg.toolCallId, { content: msg.content || [] }, msg.isError);
+      attachFullEntryLoader(entry, toolCardRenderer.toolCards.get(msg.toolCallId), (full) => {
+        toolCardRenderer.addHistoryResult(msg.toolCallId, { content: full.message?.content || [] }, full.message?.isError);
+      });
     }
   }
 
@@ -4307,6 +4459,31 @@ async function toggleTokenSaver() {
 
 tokenSaverBtn?.addEventListener('click', toggleTokenSaver);
 tokenSaverHeaderBtn?.addEventListener('click', toggleTokenSaver);
+
+// Completion notifications toggle (per browser)
+const toggleNotify = document.getElementById('toggle-notify');
+function syncNotifyToggle() {
+  if (!toggleNotify) return;
+  const on = notificationsEnabled();
+  toggleNotify.classList.toggle('on', on);
+  toggleNotify.setAttribute('aria-checked', on ? 'true' : 'false');
+}
+syncNotifyToggle();
+toggleNotify?.addEventListener('click', async () => {
+  if (notificationsEnabled()) {
+    await setNotificationsEnabled(false);
+    syncNotifyToggle();
+    showToast(t('notifyOff'), 'success', 2000);
+    return;
+  }
+  if (!notificationsSupported()) {
+    showToast(t('notifyNeedsSecure'), 'info', 5000);
+    return;
+  }
+  const granted = await setNotificationsEnabled(true);
+  syncNotifyToggle();
+  showToast(t(granted ? 'notifyOn' : 'notifyBlocked'), granted ? 'success' : 'error', granted ? 2000 : 5000);
+});
 
 // Auto-compaction toggle
 toggleAutoCompact.addEventListener('click', async () => {

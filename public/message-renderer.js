@@ -198,9 +198,12 @@ export class MessageRenderer {
       for (const image of message.images) {
         const data = String(image?.data || '');
         const mime = allowedMimes.has(image?.mimeType) ? image.mimeType : 'image/png';
-        const src = data.startsWith('data:')
+        // History entries reference images instead of inlining base64; only
+        // same-origin blob references issued by the server are accepted.
+        const url = typeof image?.url === 'string' && /^(?:\/w\/\d+)?\/api\/session-blob\?/.test(image.url) ? image.url : '';
+        const src = url || (data.startsWith('data:')
           ? (/^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=]+$/i.test(data) ? data : '')
-          : (/^[a-z0-9+/=]+$/i.test(data) ? `data:${mime};base64,${data}` : '');
+          : (/^[a-z0-9+/=]+$/i.test(data) ? `data:${mime};base64,${data}` : ''));
         if (!src) continue;
         const img = document.createElement('img');
         img.className = 'message-image';
@@ -230,6 +233,7 @@ export class MessageRenderer {
       this._renderMath(div);
       this.scrollToBottom();
     }
+    return div;
   }
 
   renderAssistantMessage(message, isStreaming = false, isHistory = false) {
