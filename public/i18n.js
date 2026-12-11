@@ -441,6 +441,12 @@ const en = {
   hubNeedsAnswer: "Waiting for your answer",
   hubUntitled: "Untitled session",
   hubStopConfirm: "Stop this session? The conversation is saved and can be resumed later.",
+  hubLargeSession: "This session file is {size}. Opening it reads the whole file into memory (about {need}; this machine has {total}), and every turn in it is slower.",
+  hubLargeContinue: "Continue in a fresh file",
+  hubLargeOpen: "Open it anyway",
+  hubLargeCancel: "Cancel",
+  hubLargeNoCompaction: "It has no recent compaction, so it cannot be continued in a fresh file.",
+  hubLargeCannotContinue: "It cannot be continued in a fresh file: the current branch does not run through its latest compaction.",
   hubStartFailed: "Could not start the session",
   hubGone: "That session is no longer running. You can resume it from history.",
   hubNoHistory: "No saved sessions yet.",
@@ -543,6 +549,13 @@ const en = {
   thinkingSeconds: "{n}s",
   thinkingHidden: "Reasoned; the model did not share the content",
   thinkingRedacted: "Reasoning withheld by the provider",
+  compactedHere: "Context compacted here",
+  historySeam: "Earlier history, from the session file this one continues",
+  longSessionNotice: "This session file is {size}. Opening it and every turn get slower as it grows. You can continue in a fresh file from the latest compaction; the old file is kept and stays readable here.",
+  longSessionContinue: "Continue in a fresh file",
+  longSessionLater: "Not now",
+  compactSummaryShow: "Show summary",
+  compactSummaryHide: "Hide summary",
 };
 
 const zh = {
@@ -981,6 +994,12 @@ const zh = {
   hubNeedsAnswer: "等待你的回应",
   hubUntitled: "未命名会话",
   hubStopConfirm: "要停止这个会话吗？对话已保存，之后可以恢复。",
+  hubLargeSession: "这个会话文件有 {size}。打开它需要把整个文件读进内存（约 {need}，本机共 {total}），之后每一轮对话也会更慢。",
+  hubLargeContinue: "续接到新文件",
+  hubLargeOpen: "仍然打开原文件",
+  hubLargeCancel: "取消",
+  hubLargeNoCompaction: "最近的记录里没有压缩点，暂时无法续接到新文件。",
+  hubLargeCannotContinue: "无法续接到新文件：当前分支不经过最近一次压缩。",
   hubStartFailed: "会话启动失败",
   hubGone: "该会话已停止运行，可以从历史记录中恢复。",
   hubNoHistory: "还没有保存的会话。",
@@ -1083,6 +1102,13 @@ const zh = {
   thinkingSeconds: "{n} 秒",
   thinkingHidden: "已思考，模型未提供思考内容",
   thinkingRedacted: "思考内容已被模型方隐藏",
+  compactedHere: "此处压缩过上下文",
+  historySeam: "以上是续接之前的会话记录",
+  longSessionNotice: "这个会话文件已有 {size}，文件越大，打开和每一轮对话就越慢。可以从最近一次压缩处续接到新文件，原文件保留，在这里仍然能往上翻看。",
+  longSessionContinue: "续接到新文件",
+  longSessionLater: "暂不",
+  compactSummaryShow: "查看摘要",
+  compactSummaryHide: "收起摘要",
 };
 
 const DICTS = { en, zh };

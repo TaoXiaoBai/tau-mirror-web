@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket } from "ws";
 import { createStaticServer } from "../lib/static-assets.mjs";
 import { createFileMetaCache, listSessionProjects } from "../lib/session-scan.mjs";
+import { planRollover, rolloverSession } from "../lib/session-rollover.mjs";
 
 const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MAX_WS_MESSAGE = 12 * 1024 * 1024;
@@ -302,6 +303,38 @@ export function createHub(options = {}) {
         broadcastToWorkerClients(worker, { type: "event", event: record });
       }
     }
+  }
+
+  // Pi reads a whole session file into memory: about 1.35 bytes of memory
+  // per byte of file on Pi 1.9 (1.8 GB for a 1.35 GB file). A file that would
+  // take a large share of this machine's memory is not opened without asking.
+  const LARGE_SESSION_BYTES = Number(options.largeSessionBytes) > 0
+    ? Number(options.largeSessionBytes)
+    : Math.min(
+        Math.max(1, Number(process.env.TAU_HUB_LARGE_SESSION_MB) || 1024) * 1024 * 1024,
+        Math.floor(os.totalmem() * 0.25),
+      );
+  function largeSessionInfo(sessionFile, liveWorkers) {
+    const file = resolveSessionFile(sessionFile);
+    if (!file) return null;
+    // Already open: joining it costs nothing more.
+    if (liveWorkers.some((worker) => samePath(worker.sessionFile, file))) return null;
+    let sizeBytes = 0;
+    try { sizeBytes = fs.statSync(file).size; } catch { return null; }
+    if (sizeBytes < LARGE_SESSION_BYTES) return null;
+    let plan = { ok: false, reason: "unreadable" };
+    try { plan = planRollover(file); } catch { /* reported as not continuable */ }
+    return {
+      file,
+      info: {
+        sizeBytes,
+        estimatedMemoryBytes: Math.round(sizeBytes * 1.35),
+        totalMemoryBytes: os.totalmem(),
+        canContinue: !!plan.ok,
+        keptBytes: plan.ok ? plan.keptBytes : 0,
+        reason: plan.ok ? null : plan.reason,
+      },
+    };
   }
 
   async function spawnWorker({ cwd, sessionFile }) {
@@ -611,7 +644,19 @@ export function createHub(options = {}) {
       if (!cwd && !body.sessionFile && body.like) {
         cwd = (await listWorkers()).find((item) => item.port === Number(body.like))?.cwd;
       }
-      const worker = await spawnWorker({ cwd, sessionFile: body.sessionFile });
+      let sessionFile = body.sessionFile;
+      if (sessionFile) {
+        const large = largeSessionInfo(sessionFile, await listWorkers());
+        if (large && body.largeSession === "continue") {
+          const result = rolloverSession(large.file);
+          if (!result.ok) return sendJson(res, 409, { error: "This session cannot be continued in a fresh file", code: "rollover_failed", reason: result.reason });
+          sessionFile = result.file;
+        } else if (large && body.largeSession !== "open") {
+          // Let the person choose before a multi-gigabyte file is loaded.
+          return sendJson(res, 409, { error: "This session file is very large", code: "large_session", ...large.info });
+        }
+      }
+      const worker = await spawnWorker({ cwd, sessionFile });
       return sendJson(res, 200, { port: worker.port, url: `/w/${worker.port}/` });
     }
     const stopMatch = /^\/hub\/workers\/(\d+)\/stop$/.exec(route);
