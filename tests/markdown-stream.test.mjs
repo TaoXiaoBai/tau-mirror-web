@@ -14,7 +14,7 @@ globalThis.localStorage ??= { getItem: () => null, setItem() {} };
 if (!globalThis.navigator?.languages) Object.defineProperty(globalThis, "navigator", { value: { languages: ["en"], language: "en" }, configurable: true });
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "tau-md-"));
-for (const name of ["i18n", "markdown", "stream-markdown", "thinking"]) {
+for (const name of ["i18n", "markdown", "stream-markdown", "thinking", "file-refs"]) {
   const source = fs.readFileSync(path.join(publicDir, `${name}.js`), "utf8").replace(/from '\.\/([\w-]+)\.js'/g, "from './$1.mjs'");
   fs.writeFileSync(path.join(tmp, `${name}.mjs`), source);
 }
@@ -22,6 +22,7 @@ const load = (name) => import(pathToFileURL(path.join(tmp, `${name}.mjs`)).href)
 const { renderMarkdown } = await load("markdown");
 const { BlockScanner, ChunkedText, splitSettledBlocks } = await load("stream-markdown");
 const { splitInlineThinking, createInlineThinkFilter } = await load("thinking");
+const { parseFileRef } = await load("file-refs");
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 
 // ── Lists ─────────────────────────────────────────────────────────────────
@@ -177,4 +178,55 @@ test("chunked text keeps the exact text and seals chunks at line ends", () => {
   } finally {
     globalThis.document = previous;
   }
+});
+
+// ── File references ─────────────────────────────────────────────────────
+test("recognises references to files", () => {
+  const ref = (path, line = null, endLine = null) => ({ path, line, endLine });
+  const yes = {
+    "src/app.ts": ref("src/app.ts"),
+    "src/app.ts:42": ref("src/app.ts", 42),
+    "src/app.ts:10-20": ref("src/app.ts", 10, 20),
+    "src/app.ts:42:7": ref("src/app.ts", 42),
+    "lib/util.py#L12-L30": ref("lib/util.py", 12, 30),
+    "package.json": ref("package.json"),
+    "README.md:3": ref("README.md", 3),
+    "./docs/notes.adoc": ref("./docs/notes.adoc"),
+    "/abs/path/to/file.rs:9": ref("/abs/path/to/file.rs", 9),
+    "C:\\work\\a.cs:5": ref("C:\\work\\a.cs", 5),
+    "packages/@scope/x/index.d.ts": ref("packages/@scope/x/index.d.ts"),
+    "Dockerfile": ref("Dockerfile"),
+    "docker/Dockerfile:12": ref("docker/Dockerfile", 12),
+    "中文目录/说明.md": ref("中文目录/说明.md"),
+    "笔记.md:8": ref("笔记.md", 8),
+  };
+  for (const [text, expected] of Object.entries(yes)) {
+    if (expected) assert.deepEqual(parseFileRef(text), expected, text);
+  }
+  for (const no of ["", "window.location", "obj.method()", "v1.2.3", "1.5", "e.g.", "https://example.com/a.js", "example.com:8080", "foo bar.ts", "a.b.c.d", "@scope/pkg", "npm", "--flag", "x => y", "0.5.1:3", "Math.max"]) {
+    assert.equal(parseFileRef(no), null, JSON.stringify(no));
+  }
+});
+
+test("file references become links, in code spans and with a line in text", () => {
+  assert.equal(
+    renderMarkdown("Look at `src/app.ts:42` first."),
+    '<p>Look at <code><a class="file-ref" href="#" role="button" data-file-ref="src/app.ts" data-line="42">src/app.ts:42</a></code> first.</p>',
+  );
+  assert.equal(
+    renderMarkdown("The bug is in lib/parse.py:10-12, not in utils.py."),
+    '<p>The bug is in <a class="file-ref" href="#" role="button" data-file-ref="lib/parse.py" data-line="10" data-end-line="12">lib/parse.py:10-12</a>, not in utils.py.</p>',
+  );
+  // Text without spaces around the reference.
+  assert.equal(
+    renderMarkdown("修改了src/app.ts:42这个文件。"),
+    '<p>修改了<a class="file-ref" href="#" role="button" data-file-ref="src/app.ts" data-line="42">src/app.ts:42</a>这个文件。</p>',
+  );
+  // Not references: ordinary code, versions, addresses.
+  for (const plain of ["Use `window.location` here.", "Upgrade to `v1.2.3`.", "Listening on example.com:8080 now.", "See https://example.com/a.js:5 for it."]) {
+    assert.ok(!renderMarkdown(plain).includes("file-ref"), plain);
+  }
+  // Nothing in the reference can break out of the attribute.
+  assert.ok(!renderMarkdown('`a/b".ts`').includes("file-ref"));
+  assert.ok(!/data-file-ref="[^"]*</.test(renderMarkdown("`a/<b>.ts`")));
 });

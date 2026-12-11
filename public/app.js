@@ -433,6 +433,119 @@ const fileBrowser = new FileBrowser(fileList, fileSidebarPath, messageInput, (fi
   const ext = name.split('.').pop()?.toLowerCase() || '';
   pendingFilePaths.push({ path: filePath, name, ext });
   renderAttachmentPreviews();
+}, {
+  onOpenFile: (filePath) => { void openFileViewer(filePath); },
+  onUploadFiles: (files, dir) => { void uploadFiles(files, dir); },
+  insertLabel: t('fileInsertPath'),
+});
+
+// ── File viewer ───────────────────────────────────────────────────────
+// Loaded on first use.
+let fileViewer = null;
+async function openFileViewer(filePath, where = {}) {
+  if (!fileViewer) {
+    const { createFileViewer } = await import('./file-viewer.js');
+    fileViewer = createFileViewer({
+      host: document.getElementById('file-viewer'),
+      notify: (message, kind = 'info') => showToast(message, kind, kind === 'error' ? 4200 : 1800),
+      insertPath: (target) => fileBrowser.insertPath(target),
+    });
+  }
+  await fileViewer.open(filePath, where);
+}
+
+// A reference such as `src/app.ts:42` in the conversation.
+document.addEventListener('click', async (event) => {
+  const link = event.target.closest?.('a.file-ref');
+  if (!link) return;
+  event.preventDefault();
+  try {
+    const res = await fetch(`/api/file/resolve?ref=${encodeURIComponent(link.dataset.fileRef || '')}`, { cache: 'no-store' });
+    if (!res.ok) throw new Error('not found');
+    const found = await res.json();
+    await openFileViewer(found.path, { line: Number(link.dataset.line) || null, endLine: Number(link.dataset.endLine) || null });
+  } catch {
+    showToast(t('fileRefNotFound', { path: link.dataset.fileRef || '' }), 'error', 3600);
+  }
+});
+
+// ── Uploads ───────────────────────────────────────────────────────────
+// One request per file, into the folder the file list shows.
+// The question sits in the file list itself: on a phone the list covers the
+// conversation, where the usual confirmation would be out of sight.
+function askReplaceUpload(name) {
+  return new Promise((resolve) => {
+    const bar = document.createElement('div');
+    bar.className = 'file-replace';
+    bar.setAttribute('role', 'alertdialog');
+    bar.setAttribute('aria-label', t('fileReplaceTitle', { name }));
+    const text = document.createElement('p');
+    const title = document.createElement('strong');
+    title.textContent = t('fileReplaceTitle', { name });
+    text.append(title, document.createTextNode(` ${t('fileReplaceMessage')}`));
+    const actions = document.createElement('div');
+    actions.className = 'file-replace-actions';
+    const finish = (value) => { bar.remove(); resolve(value); };
+    const replace = document.createElement('button');
+    replace.type = 'button';
+    replace.className = 'danger';
+    replace.textContent = t('fileReplace');
+    replace.addEventListener('click', () => finish(true));
+    const keep = document.createElement('button');
+    keep.type = 'button';
+    keep.textContent = t('cancel');
+    keep.addEventListener('click', () => finish(false));
+    bar.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.stopPropagation(); finish(false); } });
+    actions.append(replace, keep);
+    bar.append(text, actions);
+    fileSidebar.querySelector('.file-replace')?.remove();
+    fileList.before(bar);
+    keep.focus();
+  });
+}
+
+async function uploadFiles(files, dir) {
+  const target = dir || fileBrowser.currentPath || '';
+  let done = 0;
+  for (const file of files) {
+    const send = (overwrite) => fetch(`/api/files/upload?dir=${encodeURIComponent(target)}&name=${encodeURIComponent(file.name)}${overwrite ? '&overwrite=1' : ''}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    });
+    try {
+      showToast(t('fileUploading', { name: file.name }), 'loading', 60000);
+      let res = await send(false);
+      let data = await res.json().catch(() => null);
+      if (res.status === 409 && data?.code === 'exists') {
+        if (!(await askReplaceUpload(file.name))) continue;
+        res = await send(true);
+        data = await res.json().catch(() => null);
+      }
+      if (!res.ok) {
+        const reason = data?.code === 'too_large' ? t('fileTooLarge', { limit: Math.round((data.limit || 0) / 1048576) })
+          : data?.code === 'bad_name' ? t('fileBadName')
+          : data?.error || `HTTP ${res.status}`;
+        showToast(`${t('fileUploadFailed', { name: file.name })}: ${reason}`, 'error', 5200);
+        continue;
+      }
+      done++;
+    } catch (error) {
+      showToast(`${t('fileUploadFailed', { name: file.name })}: ${error.message}`, 'error', 5200);
+    }
+  }
+  if (done > 0) {
+    showToast(t('fileUploaded', { n: done }), 'success', 2400);
+    await fileBrowser.load(fileBrowser.currentPath);
+  }
+}
+
+const fileUploadInput = document.getElementById('file-upload-input');
+document.getElementById('file-sidebar-upload')?.addEventListener('click', () => fileUploadInput?.click());
+fileUploadInput?.addEventListener('change', () => {
+  const files = [...fileUploadInput.files];
+  fileUploadInput.value = '';
+  if (files.length) void uploadFiles(files, fileBrowser.currentPath);
 });
 
 fileSidebarToggle.addEventListener('click', () => {
@@ -967,6 +1080,15 @@ function handleRPCEvent(event) {
     case 'auto_retry_start':
       showToast('请求失败，正在自动重试…', 'info', 3000);
       break;
+    // Sign-in state or packages changed, here or in another tab.
+    case 'provider_accounts_changed':
+      void fetchModelInfo({ showStatus: false, refreshProviderMetadata: false });
+      settingsPanes.accounts?.then((pane) => pane?.refresh?.());
+      break;
+    case 'packages_changed':
+      settingsPanes.packages?.then((pane) => pane?.refresh?.());
+      break;
+
     case 'auto_retry_end':
       if (event.success) showToast('自动重试成功', 'success', 2000);
       else if (event.error || event.errorMessage) showChatError(event.error || event.errorMessage);
@@ -4734,6 +4856,66 @@ appearanceModeSelect?.addEventListener('change', () => {
   refreshAppearanceControls();
   refreshThemeGridSelection();
   scheduleAutomaticThemeRefresh();
+});
+
+// ── Settings tabs ─────────────────────────────────────────────────────
+// The management panes are separate modules, loaded when first shown.
+const settingsPaneLoaders = {
+  accounts: async (host) => {
+    const { mountAccounts } = await import('./settings-accounts.js');
+    return mountAccounts(host, {
+      notify: (message, kind = 'info') => showToast(message, kind, kind === 'error' ? 5200 : 2400),
+      onAccountsChanged: () => { void fetchModelInfo({ showStatus: false, refreshProviderMetadata: false }); },
+      useModel: async (provider, modelId) => {
+        const result = await rpcCommand({ type: 'set_model', provider, modelId });
+        if (result?.success) void fetchModelInfo({ showStatus: false, refreshProviderMetadata: false });
+        return !!result?.success;
+      },
+    });
+  },
+  packages: async (host) => {
+    const { mountPackages } = await import('./settings-packages.js');
+    return mountPackages(host, {
+      notify: (message, kind = 'info') => showToast(message, kind, kind === 'error' ? 5200 : 2400),
+      // Pi rebuilds its extensions on reload, this server included; the page
+      // reconnects by itself afterwards.
+      reload: async () => {
+        const result = await rpcCommand({ type: 'reload_models' });
+        if (!result?.success) showToast(result?.error || t('pkgReloadFailed'), 'error', 5200);
+        return !!result?.success;
+      },
+    });
+  },
+};
+const settingsPanes = {};
+let activeSettingsTab = 'general';
+function showSettingsTab(name) {
+  activeSettingsTab = name;
+  for (const tab of document.querySelectorAll('.settings-tab')) {
+    const selected = tab.dataset.settingsTab === name;
+    tab.classList.toggle('active', selected);
+    tab.setAttribute('aria-selected', String(selected));
+  }
+  for (const pane of document.querySelectorAll('.settings-pane')) pane.hidden = pane.id !== `settings-pane-${name}`;
+  settingsPanel.classList.toggle('wide', name !== 'general');
+  const subtitle = document.getElementById('settings-subtitle');
+  if (subtitle) subtitle.textContent = t({ accounts: 'settingsSubtitleAccounts', packages: 'settingsSubtitlePackages' }[name] || 'settingsSubtitle');
+  const loader = settingsPaneLoaders[name];
+  if (!loader) return;
+  const host = document.getElementById(`settings-pane-${name}`);
+  if (settingsPanes[name]) { settingsPanes[name].then((pane) => pane?.refresh?.()); return; }
+  host.textContent = t('loading');
+  settingsPanes[name] = loader(host).catch((error) => { host.textContent = String(error?.message || error); delete settingsPanes[name]; return null; });
+}
+for (const tab of document.querySelectorAll('.settings-tab')) tab.addEventListener('click', () => showSettingsTab(tab.dataset.settingsTab));
+// The panes are built with the language they were opened in; rebuild them
+// when it changes.
+onLocaleChange(() => {
+  for (const name of Object.keys(settingsPanes)) {
+    settingsPanes[name].then((pane) => pane?.destroy?.());
+    delete settingsPanes[name];
+  }
+  if (!settingsPanel.classList.contains('hidden')) showSettingsTab(activeSettingsTab);
 });
 
 async function openSettings() {

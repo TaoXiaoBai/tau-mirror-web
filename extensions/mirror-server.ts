@@ -23,6 +23,10 @@ import { createFileMetaCache, mapLimit, readSessionHead, compileSearchQuery, sea
 import { leanMessage, leanAssistantEvent } from "../lib/slim-message.mjs";
 import { readSessionTail, readSessionTailSync } from "../lib/session-tail.mjs";
 import { rolloverSession } from "../lib/session-rollover.mjs";
+import { RAW_TYPES, fileKind, languageFor, parseRange, readTextPreview, safeUploadName } from "../lib/file-preview.mjs";
+import { docxPreview } from "../lib/docx-preview.mjs";
+import { createLoginSessions } from "../lib/provider-login.mjs";
+import { checkPackageSource, isInside, parseSkillFile, resourcePattern, skillFileContent, toggleEntries, togglePackageSkill, validSkillName } from "../lib/pi-packages.mjs";
 import { addWorktree, findRepo, listBranches, listWorktrees, removeWorktree, repoName, samePath as sameFolder, suggestWorktreePath } from "../lib/git-worktrees.mjs";
 
 // Load tau settings from ~/.pi/agent/settings.json (falls back to env vars)
@@ -3198,9 +3202,14 @@ export default function (pi: ExtensionAPI) {
           sendTo(ws, success("reload_models", { reloading: true }));
           // Event/tool contexts cannot call ctx.reload() directly. Queue the
           // extension command above so Pi creates a command-capable context.
-          pi.sendUserMessage("/tau-reload-models", {
-            expandPromptTemplates: true,
-          });
+          // A moment later, so that the acknowledgement has left before the
+          // reload closes this server's connections (an HTTP caller would
+          // otherwise see a reset instead of the answer).
+          setTimeout(() => {
+            pi.sendUserMessage("/tau-reload-models", {
+              expandPromptTemplates: true,
+            });
+          }, 150);
           break;
         }
 
@@ -3873,6 +3882,30 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
         health.clients = clients.size;
       }
       res.end(JSON.stringify(health));
+      return;
+    }
+
+    // Packages and skills
+    if (urlPath === "/api/packages" || urlPath.startsWith("/api/packages/") || urlPath.startsWith("/api/packages?") || urlPath.startsWith("/api/skills/")) {
+      await handlePackagesRequest(req, res, urlPath);
+      return;
+    }
+
+    // Provider accounts (sign in, sign out) and model tests
+    if (urlPath.startsWith("/api/providers/") || urlPath === "/api/models/test") {
+      await handleProviderRequest(req, res, urlPath);
+      return;
+    }
+
+    // File viewer: what a file is, its text, its bytes, a Word preview, and
+    // where a reference from the conversation points.
+    const fileAction = /^\/api\/file\/(info|text|raw|docx|resolve)(?:\?|$)/.exec(urlPath)?.[1];
+    if (fileAction && (req.method === "GET" || (fileAction === "raw" && req.method === "HEAD"))) {
+      await handleFileRequest(req, res, fileAction);
+      return;
+    }
+    if ((urlPath === "/api/files/upload" || urlPath.startsWith("/api/files/upload?")) && req.method === "POST") {
+      await handleFileUpload(req, res);
       return;
     }
 
@@ -4588,6 +4621,572 @@ img{border-radius:12px}a{color:#b87a5c;font-size:18px;margin-top:16px}p{color:rg
     "venv", ".venv", "env", ".env.local",
     ".pi", "coverage", ".nyc_output", ".parcel-cache",
   ]);
+
+  // ── Provider accounts and model tests ─────────────────────────────────
+  // Pi 1.9 keeps sign-in in its model runtime: login(provider, type,
+  // interaction), where the interaction asks questions (a key, a pasted
+  // code, a choice) and reports events (a URL to open, a device code). The
+  // extension API only hands out a facade over that runtime, so it is reached
+  // through the facade; when a Pi version has no such runtime the page says
+  // that sign-in has to be done in Pi itself.
+  function modelRuntime(): any | null {
+    const runtime = (latestCtx?.modelRegistry as any)?.runtime;
+    return runtime && typeof runtime.login === "function" && typeof runtime.getProviders === "function" ? runtime : null;
+  }
+
+  // The installation's device ID, which sign-in with ChatGPT sends along.
+  // Pi keeps it in settings.json and creates it on first need; its own
+  // settings manager is used for that, so the page and the terminal count as
+  // one installation and the file is written under Pi's lock.
+  let deviceIdSettings: any = null;
+  let fallbackDeviceId = "";
+  async function prepareDeviceId(): Promise<void> {
+    deviceIdSettings = (await piPackageTools())?.settingsManager ?? null;
+  }
+  function piDeviceId(): string {
+    try {
+      const id = deviceIdSettings?.getOrCreateDeviceId?.();
+      if (typeof id === "string" && id) return id;
+    } catch {}
+    try {
+      const stored = JSON.parse(fs.readFileSync(agentSettingsPath(), "utf8")).deviceId;
+      if (typeof stored === "string" && stored) return stored;
+    } catch {}
+    return fallbackDeviceId || (fallbackDeviceId = randomUUID());
+  }
+
+  // The sign-in conversation itself (questions, events, cancel, time-out)
+  // lives in lib/provider-login.mjs.
+  const loginSessions = createLoginSessions({
+    loginOptions: () => ({ getDeviceId: piDeviceId }),
+    onDone: (session: any) => broadcast({ type: "event", event: { type: "provider_accounts_changed", provider: session.provider } }),
+  });
+
+  async function providerAccounts() {
+    const runtime = modelRuntime();
+    if (!runtime) return { supported: false, providers: [] };
+    let stored: readonly any[] = [];
+    try { stored = await runtime.listCredentials(); } catch {}
+    const custom = new Set(Object.keys(readModelsFile().providers || {}));
+    const providers = runtime.getProviders().map((provider: any) => {
+      const status = runtime.getProviderAuthStatus(provider.id) || { configured: false };
+      const apiKey = provider.auth?.apiKey;
+      const oauth = provider.auth?.oauth;
+      let models = 0;
+      try { models = provider.getModels().length; } catch {}
+      return {
+        id: provider.id,
+        name: provider.name || provider.id,
+        models,
+        custom: custom.has(provider.id),
+        configured: !!status.configured,
+        source: status.source || null,
+        sourceLabel: status.label || null,
+        stored: stored.find((item) => item.providerId === provider.id)?.type || null,
+        apiKey: apiKey ? { name: apiKey.name, canSet: typeof apiKey.login === "function" } : null,
+        oauth: oauth ? { name: oauth.name, subscription: !!oauth.isSubscription, loginLabel: oauth.loginLabel || null } : null,
+      };
+    }).sort((a: any, b: any) => Number(b.configured) - Number(a.configured) || a.name.localeCompare(b.name));
+    return { supported: true, providers };
+  }
+
+  function startProviderLogin(providerId: string, type: "api_key" | "oauth") {
+    const runtime = modelRuntime();
+    if (!runtime) throw Object.assign(new Error("This version of Pi does not offer sign-in to extensions"), { statusCode: 501 });
+    const provider = runtime.getProvider(providerId);
+    const method = type === "oauth" ? provider?.auth?.oauth : provider?.auth?.apiKey;
+    if (!provider || typeof method?.login !== "function") throw Object.assign(new Error("That provider cannot be signed in to this way"), { statusCode: 400 });
+    return loginSessions.start(runtime, providerId, type);
+  }
+
+  /** A real request with a few tokens: does this model answer, and how fast? */
+  async function testModel(providerId: string, modelId: string) {
+    const registry: any = latestCtx?.modelRegistry;
+    const model = registry?.find?.(providerId, modelId);
+    if (!model) return { ok: false, error: "No such model" };
+    const started = Date.now();
+    try {
+      const context = { messages: [{ role: "user", content: [{ type: "text", text: "Reply with the single word: ok" }], timestamp: Date.now() }] };
+      const options = { maxTokens: 64, signal: AbortSignal.timeout(45_000) };
+      const runtime = modelRuntime();
+      const message: any = runtime?.completeSimple ? await runtime.completeSimple(model, context, options) : await registry.complete(model, context, options);
+      const ms = Date.now() - started;
+      if (message?.stopReason === "error" || message?.stopReason === "aborted") return { ok: false, ms, error: String(message.errorMessage || "The model returned an error") };
+      const text = (Array.isArray(message?.content) ? message.content : []).filter((block: any) => block.type === "text").map((block: any) => block.text).join("").trim();
+      return { ok: true, ms, reply: text.slice(0, 120), usage: message?.usage ? { input: message.usage.input, output: message.usage.output } : null };
+    } catch (e: any) {
+      return { ok: false, ms: Date.now() - started, error: e?.name === "TimeoutError" ? "No answer within 45 seconds" : String(e?.message || e) };
+    }
+  }
+
+  async function handleProviderRequest(req: http.IncomingMessage, res: http.ServerResponse, urlPath: string): Promise<void> {
+    try {
+      const route = urlPath.split("?")[0];
+      if (route === "/api/providers/accounts" && req.method === "GET") return sendJson(res, 200, await providerAccounts());
+      if (route === "/api/providers/models" && req.method === "GET") {
+        const providerId = new URL(`http://localhost${req.url}`).searchParams.get("provider") || "";
+        const runtime = modelRuntime();
+        const current: any = latestCtx?.model;
+        const models = (runtime ? runtime.getModels(providerId) : []).map((model: any) => ({
+          id: model.id,
+          // Image and classifier models are listed but cannot hold a conversation.
+          chat: !model.type || model.type === "chat",
+          name: model.name || model.id,
+          contextWindow: model.contextWindow || null,
+          reasoning: !!model.reasoning,
+          images: Array.isArray(model.input) && model.input.includes("image"),
+          current: !!current && current.provider === providerId && current.id === model.id,
+        }));
+        return sendJson(res, 200, { provider: providerId, models });
+      }
+      const sessionMatch = /^\/api\/providers\/login\/([0-9a-f]{24})(\/answer|\/cancel)?$/.exec(route);
+      if (sessionMatch) {
+        const gone = { error: "That sign-in is no longer running" };
+        if (!sessionMatch[2] && req.method === "GET") {
+          const session = loginSessions.get(sessionMatch[1]);
+          return session ? sendJson(res, 200, session) : sendJson(res, 404, gone);
+        }
+        if (sessionMatch[2] === "/cancel" && req.method === "POST") {
+          req.resume();
+          const session = loginSessions.cancel(sessionMatch[1]);
+          return session ? sendJson(res, 200, session) : sendJson(res, 404, gone);
+        }
+        if (sessionMatch[2] === "/answer" && req.method === "POST") {
+          const body = await readJsonBody(req, 64 * 1024);
+          const session = loginSessions.answer(sessionMatch[1], body.promptId, body.value);
+          if (session === null) return sendJson(res, 404, gone);
+          if (session === false) return sendJson(res, 409, { error: "Nothing is waiting for that answer" });
+          return sendJson(res, 200, session);
+        }
+      }
+      if (req.method !== "POST") return sendJson(res, 404, { error: "Not found" });
+      const body = await readJsonBody(req, 64 * 1024);
+      if (route === "/api/providers/login") {
+        const type = body.type === "oauth" ? "oauth" : "api_key";
+        await prepareDeviceId();
+        return sendJson(res, 200, startProviderLogin(String(body.provider || ""), type));
+      }
+      if (route === "/api/providers/logout") {
+        const runtime = modelRuntime();
+        if (!runtime) return sendJson(res, 501, { error: "This version of Pi does not offer sign-out to extensions" });
+        await runtime.logout(String(body.provider || ""));
+        broadcast({ type: "event", event: { type: "provider_accounts_changed", provider: String(body.provider || "") } });
+        return sendJson(res, 200, { ok: true });
+      }
+      if (route === "/api/models/test") return sendJson(res, 200, await testModel(String(body.provider || ""), String(body.model || "")));
+      sendJson(res, 404, { error: "Not found" });
+    } catch (e: any) {
+      sendJson(res, e?.statusCode || 500, { error: e?.message || "provider_request_failed" });
+    }
+  }
+
+  // ── Packages and skills ───────────────────────────────────────────────
+  // Pi's own package manager does the work (the same one behind `pi install`,
+  // `pi remove` and `pi update`), so what is installed here is what Pi sees in
+  // the terminal and the other way round. A running session picks changes up
+  // on reload, which the page offers after each change.
+  async function piPackageTools(): Promise<{ mod: any; agentDir: string; cwd: string; settingsManager: any; manager: any } | null> {
+    try {
+      const mod: any = await import("@earendil-works/pi-coding-agent");
+      if (typeof mod.DefaultPackageManager !== "function" || typeof mod.SettingsManager?.create !== "function" || typeof mod.getAgentDir !== "function") return null;
+      const agentDir = mod.getAgentDir();
+      const cwd = workspaceRoot();
+      const trust: any = (latestCtx as any)?.isProjectTrusted;
+      const projectTrusted = typeof trust === "function" ? !!trust.call(latestCtx) : trust === undefined ? true : !!trust;
+      const settingsManager = mod.SettingsManager.create(cwd, agentDir, { projectTrusted });
+      const manager = new mod.DefaultPackageManager({ cwd, agentDir, settingsManager, commandOutput: "capture" });
+      return { mod, agentDir, cwd, settingsManager, manager };
+    } catch {
+      return null;
+    }
+  }
+
+  type PackageJob = { id: string; action: "install" | "remove" | "update"; source: string; state: "running" | "done" | "error"; log: string[]; error: string | null; startedAt: number; finishedAt: number | null };
+  let packageJob: PackageJob | null = null;
+  // Set once something changed that a running session only sees after reload.
+  let packagesNeedReload = false;
+
+  function startPackageJob(action: PackageJob["action"], source: string, run: (tools: NonNullable<Awaited<ReturnType<typeof piPackageTools>>>) => Promise<void>): PackageJob {
+    if (packageJob?.state === "running") throw Object.assign(new Error("Another package change is still running"), { statusCode: 409, code: "busy" });
+    const job: PackageJob = { id: randomBytes(8).toString("hex"), action, source, state: "running", log: [], error: null, startedAt: Date.now(), finishedAt: null };
+    packageJob = job;
+    const note = (line: string) => { if (!line) return; job.log.push(line); if (job.log.length > 200) job.log.shift(); };
+    (async () => {
+      const tools = await piPackageTools();
+      if (!tools) throw new Error("This version of Pi does not offer its package manager to extensions");
+      tools.manager.setProgressCallback((event: any) => {
+        if (event?.type === "error") note(`${event.source}: ${event.message || "failed"}`);
+        else if (event?.message) note(String(event.message));
+        else if (event?.type === "start") note(`${event.action} ${event.source}`);
+      });
+      await run(tools);
+      await tools.settingsManager.flush?.();
+    })().then(() => {
+      job.state = "done";
+      packagesNeedReload = true;
+    }).catch((e: any) => {
+      job.state = "error";
+      job.error = String(e?.message || e || "failed").slice(0, 2000);
+    }).finally(() => {
+      job.finishedAt = Date.now();
+      broadcast({ type: "event", event: { type: "packages_changed" } });
+    });
+    return job;
+  }
+
+  function readPackageManifest(dir: string | undefined): { name?: string; version?: string; description?: string } {
+    if (!dir) return {};
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
+      return { name: typeof manifest.name === "string" ? manifest.name : undefined, version: typeof manifest.version === "string" ? manifest.version : undefined, description: typeof manifest.description === "string" ? manifest.description.slice(0, 400) : undefined };
+    } catch { return {}; }
+  }
+
+  /**
+   * What to hand Pi to name a listed package. Settings keep a local package
+   * as a path relative to the settings file, while Pi reads what it is given
+   * relative to the working folder, so a local one is named by its full path.
+   */
+  function packageInput(entry: { source: string; installedPath?: string }): string {
+    const check = checkPackageSource(entry.source);
+    return check.ok && check.kind === "local" && entry.installedPath ? entry.installedPath : entry.source;
+  }
+
+  /** The folders whose skills are the user's own files, and may be created in or deleted from here. */
+  function ownSkillRoots(tools: { agentDir: string; cwd: string }) {
+    return { user: path.join(tools.agentDir, "skills"), project: path.join(tools.cwd, ".pi", "skills") };
+  }
+
+  function realOrSelf(target: string): string {
+    try { return fs.realpathSync(target); } catch { return path.resolve(target); }
+  }
+
+  async function packagesOverview() {
+    const tools = await piPackageTools();
+    if (!tools) return { supported: false, packages: [], skills: [], job: packageJob, needsReload: packagesNeedReload };
+    const resolved = await tools.manager.resolve(async () => "skip");
+    const configured = tools.manager.listConfiguredPackages();
+    const count = (source: string, scope: string) => {
+      const result: Record<string, number> = {};
+      for (const kind of ["extensions", "skills", "prompts", "themes"]) {
+        result[kind] = (resolved[kind] || []).filter((item: any) => item.metadata?.origin === "package" && item.metadata.source === source && item.metadata.scope === scope).length;
+      }
+      return result;
+    };
+    const packages = configured.map((entry: any) => {
+      const check = checkPackageSource(entry.source);
+      const manifest = readPackageManifest(entry.installedPath);
+      return {
+        source: entry.source,
+        scope: entry.scope,
+        kind: check.ok ? check.kind : "local",
+        name: manifest.name || (check.ok ? check.name : entry.source),
+        version: manifest.version || null,
+        description: manifest.description || null,
+        // A local package is kept as a path relative to the settings file;
+        // show where that really is.
+        path: check.ok && check.kind === "local" ? entry.installedPath || null : null,
+        installed: !!entry.installedPath && fs.existsSync(entry.installedPath),
+        filtered: !!entry.filtered,
+        resources: count(entry.source, entry.scope),
+      };
+    });
+    const failures = (resolved.installFailures || []).map((failure: any) => ({ source: failure.source, scope: failure.scope, message: String(failure.message || "").slice(0, 400) }));
+    const roots = ownSkillRoots(tools);
+    const realRoots = { user: realOrSelf(roots.user), project: realOrSelf(roots.project) };
+    const skills = (resolved.skills || []).map((item: any) => {
+      let parsed = { name: "", description: "", disableModelInvocation: false };
+      try { parsed = parseSkillFile(fs.readFileSync(item.path, "utf8").slice(0, 64 * 1024)); } catch {}
+      const real = realOrSelf(item.path);
+      const fromPackage = item.metadata?.origin === "package";
+      const fallbackName = path.basename(item.path).toLowerCase() === "skill.md" ? path.basename(path.dirname(item.path)) : path.basename(item.path, path.extname(item.path));
+      return {
+        path: item.path,
+        name: parsed.name || fallbackName,
+        description: parsed.description,
+        enabled: !!item.enabled,
+        manualOnly: parsed.disableModelInvocation,
+        scope: item.metadata?.scope || "user",
+        package: fromPackage ? item.metadata.source : null,
+        packageName: fromPackage ? packages.find((entry: any) => entry.source === item.metadata.source && entry.scope === item.metadata.scope)?.name || item.metadata.source : null,
+        own: !fromPackage && (isInside(realRoots.user, real) || isInside(realRoots.project, real)),
+      };
+    }).sort((a: any, b: any) => a.name.localeCompare(b.name));
+    return { supported: true, packages, failures, skills, job: packageJob, needsReload: packagesNeedReload, projectTrusted: tools.settingsManager.isProjectTrusted?.() !== false, cwd: tools.cwd };
+  }
+
+  async function findResolvedSkill(tools: NonNullable<Awaited<ReturnType<typeof piPackageTools>>>, skillPath: string): Promise<any | null> {
+    const resolved = await tools.manager.resolve(async () => "skip");
+    return (resolved.skills || []).find((item: any) => item.path === skillPath) || null;
+  }
+
+  async function handlePackagesRequest(req: http.IncomingMessage, res: http.ServerResponse, urlPath: string): Promise<void> {
+    try {
+      const route = urlPath.split("?")[0];
+      const query = new URL(`http://localhost${req.url}`).searchParams;
+      if (req.method === "GET") {
+        if (route === "/api/packages") return sendJson(res, 200, await packagesOverview());
+        if (route === "/api/packages/job") return sendJson(res, 200, { job: packageJob, needsReload: packagesNeedReload });
+        if (route === "/api/skills/read") {
+          const tools = await piPackageTools();
+          const skill = tools ? await findResolvedSkill(tools, query.get("path") || "") : null;
+          if (!skill) return sendJson(res, 404, { error: "No such skill" });
+          const preview = await readTextPreview(skill.path, 256 * 1024);
+          return sendJson(res, 200, { path: skill.path, content: preview.binary ? "" : preview.content, truncated: !!preview.truncated });
+        }
+        return sendJson(res, 404, { error: "Not found" });
+      }
+      if (req.method !== "POST") return sendJson(res, 405, { error: "Method not allowed" });
+      const body = await readJsonBody(req, 256 * 1024);
+      const local = body.scope === "project";
+
+      if (route === "/api/packages/install") {
+        const check = checkPackageSource(body.source);
+        if (!check.ok) return sendJson(res, 400, { error: "That is not a package source Pi can install", code: check.error });
+        return sendJson(res, 200, { job: startPackageJob("install", check.source, (tools) => tools.manager.installAndPersist(check.source, { local })) });
+      }
+      if (route === "/api/packages/remove") {
+        const source = String(body.source || "");
+        const tools = await piPackageTools();
+        // Only what is listed can be removed: the source is taken from Pi's own list.
+        const listed = tools?.manager.listConfiguredPackages().find((entry: any) => entry.source === source && entry.scope === (local ? "project" : "user"));
+        if (!listed) return sendJson(res, 404, { error: "That package is not installed" });
+        return sendJson(res, 200, { job: startPackageJob("remove", source, async (jobTools) => {
+          const removed = await jobTools.manager.removeAndPersist(packageInput(listed), { local });
+          if (!removed) throw new Error("Pi did not find that package in its settings");
+        }) });
+      }
+      if (route === "/api/packages/update") {
+        const source = body.source ? String(body.source) : "";
+        let input: string | undefined;
+        if (source) {
+          const tools = await piPackageTools();
+          const listed = tools?.manager.listConfiguredPackages().find((entry: any) => entry.source === source);
+          if (!listed) return sendJson(res, 404, { error: "That package is not installed" });
+          input = packageInput(listed);
+        }
+        return sendJson(res, 200, { job: startPackageJob("update", source || "*", (tools) => tools.manager.update(input)) });
+      }
+
+      const tools = await piPackageTools();
+      if (!tools) return sendJson(res, 501, { error: "This version of Pi does not offer its package manager to extensions" });
+
+      if (route === "/api/skills/toggle") {
+        const skill = await findResolvedSkill(tools, String(body.path || ""));
+        if (!skill) return sendJson(res, 404, { error: "No such skill" });
+        const enabled = body.enabled !== false;
+        const project = skill.metadata?.scope === "project";
+        if (skill.metadata?.origin === "package") {
+          const settings = project ? tools.settingsManager.getProjectSettings() : tools.settingsManager.getGlobalSettings();
+          const pattern = resourcePattern(skill.path, skill.metadata.baseDir || path.dirname(skill.path));
+          const updated = togglePackageSkill(settings.packages, skill.metadata.source, pattern, enabled);
+          if (!updated) return sendJson(res, 409, { error: "The package that provides this skill is not in settings" });
+          if (project) tools.settingsManager.setProjectPackages(updated); else tools.settingsManager.setPackages(updated);
+        } else {
+          const settings = project ? tools.settingsManager.getProjectSettings() : tools.settingsManager.getGlobalSettings();
+          const baseDir = skill.metadata?.baseDir || (project ? path.join(tools.cwd, ".pi") : tools.agentDir);
+          const updated = toggleEntries(Array.isArray(settings.skills) ? settings.skills : [], resourcePattern(skill.path, baseDir), enabled);
+          if (project) tools.settingsManager.setProjectSkillPaths(updated); else tools.settingsManager.setSkillPaths(updated);
+        }
+        await tools.settingsManager.flush?.();
+        packagesNeedReload = true;
+        return sendJson(res, 200, { ok: true, enabled, needsReload: true });
+      }
+
+      if (route === "/api/skills/create") {
+        const name = String(body.name || "").trim();
+        const description = String(body.description || "").trim();
+        if (!validSkillName(name)) return sendJson(res, 400, { error: "Use lowercase letters, digits and single hyphens (at most 64 characters)", code: "bad_name" });
+        if (!description || description.length > 1024) return sendJson(res, 400, { error: "A description of at most 1024 characters is required", code: "bad_description" });
+        const root = ownSkillRoots(tools)[local ? "project" : "user"];
+        const dir = path.join(root, name);
+        const file = path.join(dir, "SKILL.md");
+        if (fs.existsSync(dir)) return sendJson(res, 409, { error: "A skill with that name already exists", code: "exists" });
+        await fs.promises.mkdir(dir, { recursive: true });
+        await fs.promises.writeFile(file, skillFileContent({ name, description, body: String(body.body || "").slice(0, 200_000) }), { flag: "wx" });
+        packagesNeedReload = true;
+        return sendJson(res, 200, { ok: true, path: file, needsReload: true });
+      }
+
+      if (route === "/api/skills/delete") {
+        const skill = await findResolvedSkill(tools, String(body.path || ""));
+        if (!skill || skill.metadata?.origin === "package") return sendJson(res, 404, { error: "No such skill of your own" });
+        const roots = ownSkillRoots(tools);
+        const real = realOrSelf(skill.path);
+        const root = [roots.user, roots.project].map(realOrSelf).find((candidate) => isInside(candidate, real) && candidate !== real);
+        if (!root) return sendJson(res, 403, { error: "Only skills in your own skills folders can be deleted here", code: "not_own" });
+        // A skill is its folder (SKILL.md plus what it bundles); a lone
+        // Markdown file directly in the skills folder is just that file.
+        const isSkillFolder = path.basename(real).toLowerCase() === "skill.md" && path.dirname(real) !== root;
+        const target = isSkillFolder ? path.dirname(real) : real;
+        if (!isInside(root, target) || target === root) return sendJson(res, 403, { error: "Only skills in your own skills folders can be deleted here", code: "not_own" });
+        await fs.promises.rm(target, { recursive: isSkillFolder, force: false });
+        packagesNeedReload = true;
+        return sendJson(res, 200, { ok: true, needsReload: true });
+      }
+
+      sendJson(res, 404, { error: "Not found" });
+    } catch (e: any) {
+      sendJson(res, e?.statusCode || 500, { error: e?.message || "packages_request_failed", code: e?.code });
+    }
+  }
+
+  // ── File viewer and uploads ───────────────────────────────────────────
+  const MAX_DOCX_BYTES = 40 * 1024 * 1024;
+  const MAX_UPLOAD_BYTES = Math.max(1, Number(process.env.TAU_UPLOAD_MAX_MB) || 200) * 1024 * 1024;
+
+  function sendJson(res: http.ServerResponse, status: number, body: any): void {
+    res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(JSON.stringify(body));
+  }
+
+  /** A path as the model writes it ("src/app.ts", "./a/b.md", "app.ts") to a file in the workspace. */
+  async function resolveFileReference(reference: string): Promise<{ path: string; matches: number } | null> {
+    const cleaned = String(reference || "").trim().replace(/^file:\/\//, "").replace(/^\.\//, "");
+    if (!cleaned || cleaned.length > 1024) return null;
+    const root = workspaceRoot();
+    const direct = resolveAllowedWorkspacePath(path.isAbsolute(cleaned) ? cleaned : path.join(root, cleaned), "file");
+    if (direct) return { path: direct, matches: 1 };
+    if (path.isAbsolute(cleaned)) return null;
+    // Not at that exact place: look for files whose path ends with it.
+    const wanted = cleaned.replace(/\\/g, "/").toLowerCase();
+    const { files } = await findWorkspaceFiles(path.basename(cleaned), 200);
+    const hits = files.filter((file) => { const lower = file.toLowerCase(); return lower === wanted || lower.endsWith(`/${wanted}`); })
+      .sort((a, b) => a.length - b.length);
+    if (hits.length === 0) return null;
+    const found = resolveAllowedWorkspacePath(path.join(root, hits[0]), "file");
+    return found ? { path: found, matches: hits.length } : null;
+  }
+
+  async function handleFileRequest(req: http.IncomingMessage, res: http.ServerResponse, action: string): Promise<void> {
+    try {
+      const query = new URL(`http://localhost${req.url}`).searchParams;
+      if (action === "resolve") {
+        const found = await resolveFileReference(query.get("ref") || "");
+        return found ? sendJson(res, 200, found) : sendJson(res, 404, { error: "No such file in the workspace" });
+      }
+      const filePath = resolveAllowedWorkspacePath(query.get("path") || "", "file");
+      if (!filePath) return sendJson(res, 404, { error: "No such file in the workspace" });
+      const stat = fs.statSync(filePath);
+      const name = path.basename(filePath);
+
+      if (action === "info") {
+        return sendJson(res, 200, {
+          path: filePath,
+          name,
+          relative: path.relative(workspaceRoot(), filePath).replace(/\\/g, "/"),
+          size: stat.size,
+          mtime: stat.mtimeMs,
+          kind: fileKind(name),
+          language: languageFor(name),
+        });
+      }
+
+      if (action === "text") {
+        const preview = await readTextPreview(filePath);
+        return sendJson(res, 200, { ...preview, mtime: preview.mtimeMs, language: languageFor(name) });
+      }
+
+      if (action === "docx") {
+        if (stat.size > MAX_DOCX_BYTES) return sendJson(res, 413, { error: "The document is too large to preview" });
+        try {
+          return sendJson(res, 200, { ...docxPreview(await fs.promises.readFile(filePath)), size: stat.size, mtime: stat.mtimeMs });
+        } catch (e: any) {
+          return sendJson(res, 422, { error: e?.message || "This document could not be read" });
+        }
+      }
+
+      // raw: the file's bytes. Only types a browser displays on its own are
+      // served inline, each as exactly its own type; everything else is a
+      // download. A workspace can hold anything, including HTML and SVG with
+      // scripts, and nothing from it may run as part of this page.
+      const extension = path.extname(name).slice(1).toLowerCase();
+      const type = query.get("download") === "1" ? undefined : (RAW_TYPES as Record<string, string>)[extension];
+      const headers: Record<string, string | number> = {
+        "Content-Type": type || "application/octet-stream",
+        "Content-Disposition": `${type ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(name)}`,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+        "Last-Modified": stat.mtime.toUTCString(),
+      };
+      // The built-in PDF viewer does not start inside a sandbox; a PDF cannot
+      // script this page. Everything else is shown without any privileges.
+      headers["Content-Security-Policy"] = type === "application/pdf" ? "default-src 'none'; style-src 'unsafe-inline'; object-src 'self'; plugin-types application/pdf" : "sandbox; default-src 'none'; style-src 'unsafe-inline'";
+      const range = parseRange(String(req.headers.range || ""), stat.size);
+      if (range === "unsatisfiable") {
+        res.writeHead(416, { "Content-Range": `bytes */${stat.size}`, "Cache-Control": "no-store" });
+        res.end();
+        return;
+      }
+      const start = range ? range.start : 0;
+      const end = range ? range.end : stat.size - 1;
+      if (range) headers["Content-Range"] = `bytes ${start}-${end}/${stat.size}`;
+      headers["Content-Length"] = stat.size === 0 ? 0 : end - start + 1;
+      res.writeHead(range ? 206 : 200, headers);
+      if (req.method === "HEAD" || stat.size === 0) { res.end(); return; }
+      const stream = fs.createReadStream(filePath, { start, end });
+      stream.on("error", () => res.destroy());
+      stream.pipe(res);
+    } catch (e: any) {
+      if (!res.headersSent) sendJson(res, 500, { error: e?.message || "file_request_failed" });
+      else res.destroy();
+    }
+  }
+
+  /** One file per request, as the raw body: POST /api/files/upload?dir=…&name=…[&overwrite=1] */
+  async function handleFileUpload(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const query = new URL(`http://localhost${req.url}`).searchParams;
+    const dir = resolveAllowedWorkspacePath(query.get("dir") || workspaceRoot(), "directory");
+    const name = safeUploadName(query.get("name"));
+    if (!dir) { req.resume(); return sendJson(res, 403, { error: "That folder is outside the workspace", code: "outside" }); }
+    if (!name) { req.resume(); return sendJson(res, 400, { error: "That file name cannot be used", code: "bad_name" }); }
+    const declared = Number(req.headers["content-length"]);
+    if (Number.isFinite(declared) && declared > MAX_UPLOAD_BYTES) {
+      req.resume();
+      return sendJson(res, 413, { error: "The file is too large", code: "too_large", limit: MAX_UPLOAD_BYTES });
+    }
+    const target = path.join(dir, name);
+    let exists = false;
+    try { exists = !!fs.lstatSync(target); } catch {}
+    if (exists && query.get("overwrite") !== "1") { req.resume(); return sendJson(res, 409, { error: "A file with that name already exists", code: "exists" }); }
+    if (exists && fs.lstatSync(target).isDirectory()) { req.resume(); return sendJson(res, 409, { error: "A folder with that name already exists", code: "is_folder" }); }
+
+    // Written next to the destination and moved into place when complete, so
+    // a failed upload never leaves half a file under the real name.
+    const temporary = path.join(dir, `.${name}.${randomBytes(4).toString("hex")}.uploading`);
+    let received = 0;
+    let failed: { status: number; body: any } | null = null;
+    const out = fs.createWriteStream(temporary, { flags: "wx" });
+    const cleanup = () => { try { fs.unlinkSync(temporary); } catch {} };
+    await new Promise<void>((resolve) => {
+      req.on("data", (chunk: Buffer) => {
+        received += chunk.length;
+        if (received > MAX_UPLOAD_BYTES && !failed) {
+          failed = { status: 413, body: { error: "The file is too large", code: "too_large", limit: MAX_UPLOAD_BYTES } };
+          req.unpipe(out);
+          out.destroy();
+          req.resume();
+        }
+      });
+      req.on("aborted", () => { failed ||= { status: 400, body: { error: "The upload was interrupted", code: "aborted" } }; out.destroy(); resolve(); });
+      out.on("error", (error: any) => { failed ||= { status: 500, body: { error: error?.message || "write_failed" } }; resolve(); });
+      out.on("close", () => resolve());
+      req.pipe(out);
+    });
+    if (failed) {
+      cleanup();
+      if (!res.headersSent && !res.destroyed) sendJson(res, (failed as any).status, (failed as any).body);
+      return;
+    }
+    try {
+      fs.renameSync(temporary, target);
+    } catch (e: any) {
+      cleanup();
+      return sendJson(res, 500, { error: e?.message || "rename_failed" });
+    }
+    fileIndexCache = null;
+    sendJson(res, 200, { path: target, name, size: received, replaced: exists });
+  }
 
   // ── Git worktrees ─────────────────────────────────────────────────────
   // Folders that have sessions; a worktree request must name a repository

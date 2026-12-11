@@ -108,6 +108,22 @@ async function highlightElement(code) {
 }
 
 /**
+ * Highlighted HTML for a whole source text, or null when the language is not
+ * known or the text is too long to be worth tokenising.
+ */
+export async function highlightSource(source, languageHint) {
+  const language = ALIASES[String(languageHint || '').toLowerCase()];
+  if (!language || !source || source.length > 400_000) return null;
+  const hljs = await loadLanguage(language);
+  if (!hljs) return null;
+  try {
+    return hljs.highlight(source, { language, ignoreIllegals: true }).value;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Highlight code blocks under `container`, now and as they are added.
  * Blocks inside the still-changing tail of a streaming message are skipped
  * until they become stable.

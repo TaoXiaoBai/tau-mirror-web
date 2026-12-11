@@ -38,11 +38,17 @@ function formatSize(bytes) {
 }
 
 export class FileBrowser {
-  constructor(container, pathEl, messageInput, onFileInserted = null) {
+  constructor(container, pathEl, messageInput, onFileInserted = null, options = {}) {
     this.container = container;
     this.pathEl = pathEl;
     this.messageInput = messageInput;
     this.onFileInserted = onFileInserted;
+    // Opens a file in the viewer. Without it a click inserts the path, as before.
+    this.onOpenFile = options.onOpenFile || null;
+    // Receives files dropped onto the list from outside the browser.
+    this.onUploadFiles = options.onUploadFiles || null;
+    this.insertLabel = options.insertLabel || 'Insert path';
+    this.setupUploadDrop();
     this.currentPath = null;
     this.rootPath = null;
 
@@ -129,10 +135,27 @@ export class FileBrowser {
         el.appendChild(sizeEl);
       }
 
-      // Click: navigate directory or insert file path into input
+      // Put the path into the message without opening the file.
+      if (!item.isDirectory && this.onOpenFile) {
+        const insert = document.createElement('button');
+        insert.type = 'button';
+        insert.className = 'file-insert';
+        insert.title = this.insertLabel;
+        insert.setAttribute('aria-label', `${this.insertLabel}: ${item.name}`);
+        insert.textContent = '+';
+        insert.addEventListener('click', (event) => {
+          event.stopPropagation();
+          this.insertPath(item.path);
+        });
+        el.appendChild(insert);
+      }
+
+      // Click: open a folder, or show the file
       el.addEventListener('click', () => {
         if (item.isDirectory) {
           this.load(item.path);
+        } else if (this.onOpenFile) {
+          this.onOpenFile(item.path);
         } else {
           this.insertPath(item.path);
         }
@@ -182,6 +205,28 @@ export class FileBrowser {
     input.focus();
     input.dispatchEvent(new Event('input'));
     if (this.onFileInserted) this.onFileInserted(filePath);
+  }
+
+  // Files dragged in from the desktop are uploaded into the folder shown.
+  setupUploadDrop() {
+    const list = this.container;
+    const carriesFiles = (event) => [...(event.dataTransfer?.types || [])].includes('Files');
+    list.addEventListener('dragover', (event) => {
+      if (!this.onUploadFiles || !carriesFiles(event)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+      list.classList.add('upload-hover');
+    });
+    list.addEventListener('dragleave', (event) => {
+      if (!list.contains(event.relatedTarget)) list.classList.remove('upload-hover');
+    });
+    list.addEventListener('drop', (event) => {
+      list.classList.remove('upload-hover');
+      if (!this.onUploadFiles || !carriesFiles(event)) return;
+      event.preventDefault();
+      const files = [...event.dataTransfer.files];
+      if (files.length) this.onUploadFiles(files, this.currentPath);
+    });
   }
 
   setupDropTarget() {

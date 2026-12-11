@@ -5,6 +5,7 @@
  * task lists, images, paragraphs.
  */
 import { t } from './i18n.js';
+import { parseFileRef, replaceFileRefsInText } from './file-refs.js';
 
 export function renderMarkdown(text) {
   if (!text) return '';
@@ -298,6 +299,12 @@ export function renderUserMarkdown(text) {
   return html.replace(/\n$/, '');
 }
 
+function fileRefLink(ref, label) {
+  const line = ref.line ? ` data-line="${ref.line}"` : '';
+  const end = ref.endLine ? ` data-end-line="${ref.endLine}"` : '';
+  return `<a class="file-ref" href="#" role="button" data-file-ref="${escapeAttribute(ref.path)}"${line}${end}>${escapeHtml(label)}</a>`;
+}
+
 function renderInline(source) {
   // Escape untrusted model/user text before adding the small HTML subset Tau
   // owns. Placeholders keep code, math, links, and images out of later regexes.
@@ -309,7 +316,11 @@ function renderInline(source) {
   };
 
   let text = String(source ?? '');
-  text = text.replace(/`([^`]+)`/g, (_, code) => protect(`<code>${escapeHtml(code)}</code>`));
+  text = text.replace(/`([^`]+)`/g, (_, code) => {
+    // A code span that names a file opens it in the viewer.
+    const ref = parseFileRef(code);
+    return protect(ref ? `<code>${fileRefLink(ref, code)}</code>` : `<code>${escapeHtml(code)}</code>`);
+  });
   text = text.replace(/\$\$([\s\S]*?)\$\$/g, (match) => protect(escapeHtml(match)));
   text = text.replace(/\$(?=[^\d\s])[^$\n]+?(?<=\S)\$/g, (match) => protect(escapeHtml(match)));
 
@@ -328,6 +339,8 @@ function renderInline(source) {
     if (!url) return escapeHtml(match);
     return `${prefix}${protect(`<a href="${escapeAttribute(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(rawUrl)}</a>`)}`;
   });
+  // "src/app.ts:42" in running text.
+  text = replaceFileRefsInText(text, (ref, label) => protect(fileRefLink(ref, label)));
 
   text = escapeHtml(text);
   text = text.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');

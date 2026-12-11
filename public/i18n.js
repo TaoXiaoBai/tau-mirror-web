@@ -552,6 +552,26 @@ const en = {
   compactedHere: "Context compacted here",
   close: "Close",
   loading: "Loading…",
+  settingsSubtitleAccounts: "Sign in to providers and test models",
+  settingsSubtitlePackages: "Pi packages and the skills the model can use",
+  settingsTabGeneral: "General",
+  settingsTabAccounts: "Accounts and models",
+  settingsTabPackages: "Packages and skills",
+  copy: "Copy",
+  copied: "Copied",
+  pkgReloadFailed: "Pi could not reload right now",
+  fileInsertPath: "Insert path",
+  fileInserted: "Path added to the message",
+  fileRefNotFound: "No file matches {path} in this workspace",
+  fileUpload: "Upload files here",
+  fileUploading: "Uploading {name}…",
+  fileUploaded: "Uploaded {n} file(s)",
+  fileUploadFailed: "Could not upload {name}",
+  fileTooLarge: "larger than the {limit} MB limit",
+  fileBadName: "that file name cannot be used here",
+  fileReplace: "Replace",
+  fileReplaceTitle: "Replace {name}?",
+  fileReplaceMessage: "A file with this name is already in the folder. Uploading replaces it.",
   worktrees: "Worktrees",
   worktreesOf: "Worktrees of {name}",
   worktreeNotRepo: "This folder is not in a git repository.",
@@ -1144,6 +1164,26 @@ const zh = {
   compactedHere: "此处压缩过上下文",
   close: "关闭",
   loading: "加载中…",
+  settingsSubtitleAccounts: "登录供应商、测试模型",
+  settingsSubtitlePackages: "Pi 插件包，以及模型可以用的技能",
+  settingsTabGeneral: "通用",
+  settingsTabAccounts: "账号与模型",
+  settingsTabPackages: "插件与技能",
+  copy: "复制",
+  copied: "已复制",
+  pkgReloadFailed: "Pi 现在无法重新加载",
+  fileInsertPath: "插入路径",
+  fileInserted: "路径已加入输入框",
+  fileRefNotFound: "工作区里找不到 {path}",
+  fileUpload: "上传文件到这里",
+  fileUploading: "正在上传 {name}…",
+  fileUploaded: "已上传 {n} 个文件",
+  fileUploadFailed: "上传 {name} 失败",
+  fileTooLarge: "超过了 {limit} MB 的上限",
+  fileBadName: "这个文件名在这里不能用",
+  fileReplace: "替换",
+  fileReplaceTitle: "替换 {name}？",
+  fileReplaceMessage: "目录里已经有同名文件，上传会替换它。",
   worktrees: "Worktree",
   worktreesOf: "{name} 的 worktree",
   worktreeNotRepo: "这个目录不在 git 仓库里。",
@@ -1206,6 +1246,17 @@ export function getLocalePreference() {
 export function getLocale() {
   const pref = getLocalePreference();
   return pref === 'auto' ? detectSystemLocale() : pref;
+}
+
+/**
+ * Add strings to the tables. Parts of the page that load on first use bring
+ * their own text this way instead of making every visit download it.
+ * @param {Record<string, Record<string, string>>} tables by locale
+ */
+export function addStrings(tables) {
+  for (const [locale, table] of Object.entries(tables)) {
+    if (DICTS[locale]) Object.assign(DICTS[locale], table);
+  }
 }
 
 export function t(key, vars = {}) {
